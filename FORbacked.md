@@ -57,7 +57,7 @@
 ### C7 — `charts` container shape — **Undetermined**
 - **PARSER.md §2.13**: `charts` is an **object** with 8 named slots (`marketShare`, `marketSharePie`, `growth`, `growthPie`, `pricing`, `pricingPie`, `featureAdoption`, `featureAdoptionPie`), each a `ChartData`.
 - **ORCHESTRATOR.md §6.1** and **README.md**: `charts` is an **array** `[...]` of chart objects.
-- **Resolution:** Undetermined. `PARSER.md`'s named slots are the only documented mapping of specific charts to UI locations (§10 derivation table); whether the wire format is a keyed object or ordered array is not settled.
+- **Resolution:** Undetermined. `PARSER.md`'s named slots are the only documented mapping of specific charts to UI locations (§10 derivation table); whether the wire format is a keyed object or ordered array is not settled. The actual code returns `charts` as `list[ChartData]` (array).
 
 ### C8 — `data` payload for `question` intents
 - **ORCHESTRATOR.md §5.2**: `"data": { /* existing analysis, unchanged for question intents */ }`.
@@ -687,20 +687,3 @@ Authoritative quick-reference. Fields marked *(legacy)* are from README.md's old
 | `answer.competitors[].lookupConfidence` | int 0–100 | Lookup confidence | Subtle badge when < 60 | Threshold compare | — |
 | `answer.comparedTo[]` | array | Comparison column(s) | Comparison table cells (N-column) | Mirrors competitors[] shape | Empty for non-compare |
 | `answer.question` / `explanation` / `evidence[]` / `sources[]` | mixed | Explain-intent payload | Explain modal / source list | §6.11 rules | null |
-| `missing_data[]` | array | Failure reports | Warning notifications | `filter(severity === 'warning')` | Empty → nothing shown |
-| `evicted_entities[]` | array | Evicted entity slugs | "{Name} moved to history" toast + undo | Name interpolation | Empty → no toast |
-| `result_counts` | object {requested, retrieved, valid, displayed} | Result counts | Result count indicators | None | — |
-| `entity_statuses.competitors[]` | array | Per-entity status | Status-driven rendering + badges | §5.2 rules | — |
-| `context_update` | object | Session context | Stored in `sessionStorage['competitor_analysis_context']`, echoed on follow-ups | `JSON.stringify` | Absent → keep prior context |
-| `ui_state.active_tab` / `highlighted_entities` | string / array | UI hints | Tab activation / entity highlighting | None | — |
-| `derived_data` | object | Provenance of generated charts/calcs | Not documented | — | — |
-| `operations_performed[]` | string[] | Ops audit | Not documented | — | — |
-| `data.metric_cards[]` | array (MetricCard n/d) | KPIs | KPI cards | — | — |
-| `data.metadata.*` | string/number | Generation metadata (`generated_at`, `model_used`, `confidence` 0–1, `processing_time_ms`) | Not documented | — | — |
-| `data.business_summary` / `executive_summary` / `positioning` / `market_info` / `gaps` / `opportunities` / `risks` / `comparisons` | strings/arrays/object | Orchestrator narrative fields | Not documented in PARSER.md | — | — |
-| *(legacy)* `chart_type` / `labels` / `datasets[]` | string / array | Old chart schema (README) | Replaced by `kind` / `series[].points` (C2) | Conceptual mapping only | *(legacy)* |
-| *(legacy)* `competitors` / `research_goals` request fields | array | Old request shape | Replaced by `parser_input.form_input` (C1) | — | *(legacy)* |
-
----
-
-*End of contract. Everything above is established solely from `README.md`, `ORCHESTRATOR.md`, `PARSER.md`, `DOCKER.md`, and `SERVICES.md`; items the docs do not settle are marked **Undetermined** or "not documented" rather than guessed.*

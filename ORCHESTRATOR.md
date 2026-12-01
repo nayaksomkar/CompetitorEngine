@@ -157,50 +157,51 @@ This is the flow that handles queries like *"tell me about Fragante"*. The orche
 ### 5.1 Planner Steps
 
 1. **Resolve entities from the message**
-   - Extract every proper-noun company / brand mention.
-   - Normalize (lowercase, strip legal suffixes: "Inc", "Ltd", "Pvt", "India", etc.) → slug.
-   - Check against `context_update.entities.competitors`. Each entity is either `in_context` or `needs_lookup`.
+    - Extract every proper-noun company / brand mention.
+    - Normalize (lowercase, strip legal suffixes: "Inc", "Ltd", "Pvt", "India", etc.) → slug.
+    - Check against `context_update.entities.competitors`. Each entity is either `in_context` or `needs_lookup`.
 
 2. **For each `needs_lookup` entity, run a WebHunter search**
-   - Query templates (orchestrator chooses the best one based on the user's industry context and the requested metric — `profile` / `pricing` / `market_share` / `funding`):
-     - `"{company} company profile {industry}"`
-     - `"{company} pricing {industry}"`
-     - `"{company} competitors market share"`
-     - `"{company} funding headquarters"`
-   - WebHunter returns up to N=8 sources with `{title, url, snippet, publisher, date}`, bounded by `max_pages: 5` / `timeout_ms: 30000`.
-   - Relevance-partitioned: results whose title/snippet actually mention the company come first; the rest are preserved after them (partial evidence is kept, not dropped). When *no* result mentions the company, only a small head sample (top 2) is passed downstream so name-collision junk is not treated as evidence.
-   - Keep the top 5 by relevance; deduplicate by domain.
+    - Query templates (orchestrator chooses the best one based on the user's industry context and the requested metric — `profile` / `pricing` / `market_share` / `funding`):
+      - `"{company} company profile {industry}"`
+      - `"{company} pricing {industry}"`
+      - `"{company} competitors market share"`
+      - `"{company} funding headquarters"`
+    - WebHunter returns up to N=8 sources with `{title, url, snippet, publisher, date}`, bounded by `max_pages: 5` / `timeout_ms: 30000`.
+    - Relevance-partitioned: results whose title/snippet actually mention the company come first; the rest are preserved after them (partial evidence is kept, not dropped). When *no* result mentions the company, only a small head sample (top 2) is passed downstream so name-collision junk is not treated as evidence.
+    - Keep the top 5 by relevance; deduplicate by domain.
 
 3. **Ask LLMPing to extract a profile**
-   - Input: `{ company_name, industry, sources[] }`.
-   - Output schema (strict):
-     ```json
-     {
-       "name": "Fragante",
-       "description": "1-2 sentence summary",
-       "pricingTier": "Premium | Mid-range | Budget | Ultra-Premium | unknown",
-       "marketPosition": "Leader | Challenger | Niche | Emerging | unknown",
-       "marketShare": null,
-       "growthRate": null,
-       "funding": "string or null",
-       "founded": "string or null",
-       "hq": "string or null",
-       "strengths": ["up to 3"],
-       "weaknesses": ["up to 3"],
-       "confidence": 0-100,
-       "sourceCount": 5
-     }
-     ```
-   - If `confidence < 40` or `sourceCount < 2`, the orchestrator marks the entity `partial` and includes it in `missing_data`.
+    - Input: `{ company_name, industry, sources[] }`.
+    - Output schema (strict):
+      ```json
+      {
+        "name": "Fragante",
+        "description": "1-2 sentence summary",
+        "pricingTier": "Premium | Mid-range | Budget | Ultra-Premium | unknown",
+        "marketPosition": "Leader | Challenger | Niche | Emerging | unknown",
+        "marketShare": null,
+        "growthRate": null,
+        "funding": "string or null",
+        "founded": "string or null",
+        "hq": "string or null",
+        "strengths": ["up to 3"],
+        "weaknesses": ["up to 3"],
+        "confidence": 0-100,
+        "sourceCount": 5
+      }
+      ```
+    - If `confidence < 40` or `sourceCount < 2`, the orchestrator marks the entity `partial` and includes it in `missing_data`.
 
 4. **Merge into the response**
-   - `in_context` entities use the cached profile from the previous analysis.
-   - `needs_lookup` entities use the freshly extracted profile and are flagged `source: "web"`.
-   - The full set is returned in `data.competitors[]` (existing) **or** `data.answer.competitors[]` (new, for one-off questions — see 5.2).
+    - `in_context` entities use the cached profile from the previous analysis.
+    - `needs_lookup` entities use the freshly extracted profile and are flagged `source: "web"`.
+    - The full set is returned in `data.competitors[]` (existing) **or** `data.answer.competitors[]` (new, for one-off questions — see 5.2).
 
 5. **Write back into context_update**
-   - Add the new entity slug to `context_update.entities.competitors` (max 3 active).
-   - If the cap is hit, the oldest `needs_lookup` entity is dropped and reported in `evicted_entities[]`.
+    - Add the new entity slug to `context_update.entities.competitors` (max 3 active).
+    - If the cap is hit, the oldest `needs_lookup` entity is dropped and reported in `evicted_entities[]`.
+    - The evicted entity's profile is cached for 24h in `_evicted_profile_cache` so follow-ups can answer without re-fetching.
 
 ### 5.2 Response Shape for Lookup Questions
 
@@ -267,7 +268,7 @@ The orchestrator reads `message`, extracts "Fragante", sees it's not in `context
 
 ### 5.4 Follow-Up Questions
 
-A follow-up ("and how does it compare to Jo Malone?") is sent the same way — the orchestrator uses `context_update` to resolve pronouns ("it", "the cheaper one", "the leader") per §8.4 of the previous version. If the follow-up introduces a new company, that company is looked up the same way.
+A follow-up ("and how does it compare to Jo Malone?") is sent the same way — the orchestrator uses `context_update` to resolve pronouns ("it", "the cheaper one", "the leader") per §8.3. If the follow-up introduces a new company, that company is looked up the same way.
 
 ---
 
@@ -294,7 +295,7 @@ A follow-up ("and how does it compare to Jo Malone?") is sent the same way — t
     "charts": [ /* ChartData[] */ ],
     "metric_cards": [ /* MetricCard[] */ ],
     "insights": [ /* InsightItem[] */ ],
-    "recommendations": [ /* Recommendation[] */ ],
+    "recommendations": [ /* InsightItem[] */ ],
     "action_plan": [ /* ActionPlanItem[] */ ],
     "report": "...",
     "sources": [ /* Source[] */ ],
@@ -353,7 +354,7 @@ For web-looked-up entities (`source: "web"`), include `lookupConfidence` (0-100)
 | Operation                 | Max Retries | Delay | Fallback                  |
 |---------------------------|-------------|-------|---------------------------|
 | Bootstrap (full analysis) | 2           | 1s    | Return partial data       |
-| WebHunter search (per entity) | 2       | 500ms | Mark entity `failed`      |
+| WebHunter search (per entity) | 2       | 1s    | Mark entity `failed`      |
 | LLMPing extraction (per entity) | 2     | 500ms | Use raw sources only      |
 | Chat / explain / compare  | 0           | —     | Single attempt            |
 

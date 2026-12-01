@@ -1,4 +1,4 @@
-# Parser.md — Dynamic Data, Partial Results & UI Data Flow
+# PARSER.md — Dynamic Data, Partial Results & UI Data Flow
 
 ## 1. Core Objective
 
@@ -349,16 +349,7 @@ The sample data (perfume/protein) demonstrates the UI structure — the parser m
   "recommendations": ["InsightItem"],
   "actionPlan": ["ActionPlanItem"],
   "reports": ["Report"],
-  "charts": {
-    "marketShare": "ChartData",
-    "marketSharePie": "ChartData",
-    "growth": "ChartData",
-    "growthPie": "ChartData",
-    "pricing": "ChartData",
-    "pricingPie": "ChartData",
-    "featureAdoption": "ChartData",
-    "featureAdoptionPie": "ChartData"
-  },
+  "charts": [ /* ChartData[] */ ],
   "swot": "SWOT",
   "sources": ["Source"],
   "conversation": ["ChatMessage"]
@@ -701,16 +692,7 @@ Update browser instance context (see Section 7).
     "recommendations": ["InsightItem"],
     "actionPlan": ["ActionPlanItem"],
     "reports": ["Report"],
-    "charts": {
-      "marketShare": "ChartData",
-      "marketSharePie": "ChartData",
-      "growth": "ChartData",
-      "growthPie": "ChartData",
-      "pricing": "ChartData",
-      "pricingPie": "ChartData",
-      "featureAdoption": "ChartData",
-      "featureAdoptionPie": "ChartData"
-    },
+    "charts": [ /* ChartData[] */ ],
     "swot": "SWOT",
     "sources": ["Source"],
     "conversation": ["ChatMessage"]
@@ -749,7 +731,6 @@ Update browser instance context (see Section 7).
 ### 7.1 Storage
 
 Use `sessionStorage` (cleared when tab/browser closes):
-
 ```typescript
 const CONTEXT_KEY = 'competitor_analysis_context';
 ```
@@ -828,7 +809,7 @@ Overwrite (don't append) Context in sessionStorage
 | "it" / "that one" | Use `context.entities.focus` |
 | "the cheaper one" | Find lowest `priceMonthly` in current data |
 | "the leader" | Find competitor with `marketPosition: "Leader"` |
-| "compare them" | Use last two entities mentioned |
+| "compare them" | Use last two entities mentioned in the session |
 | "remove that" | Remove from context.entities |
 | "add X" | Add to context.entities (if < 3), trigger regeneration |
 | "the other one" | Use non-focus entity from context |

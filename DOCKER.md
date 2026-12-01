@@ -147,3 +147,15 @@ API path (e.g. `/research/sync`).
 Use the `--add-host=host.docker.internal:host-gateway` flag shown above, or run
 all three containers on a shared user-defined bridge network and use service
 names instead of `host.docker.internal`.
+
+## Port Mapping Note (WebHunter)
+
+The discovery candidate list in `app/services/discovery.py` probes:
+- `host.docker.internal:8765` (host port mapping)
+- `webhunter:8000` (Docker DNS service name — **internal container port**)
+- `localhost:8765` (host port mapping)
+
+The WebHunter container runs on internal port 8000, mapped to host port 8765.
+When using Docker Compose or a shared network, the `webhunter:8000` candidate
+will work. The `host.docker.internal:8765` and `localhost:8765` candidates
+work when containers are run standalone with port mappings as shown above.
