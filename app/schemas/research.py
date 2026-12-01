@@ -1,11 +1,16 @@
-"""Contract between CompetitorEngine and WebHunter."""
+"""Legacy research contracts, retained for backward compatibility.
+
+The WebHunter microservice was replaced by the internal research
+module (app/services/research.py); these models keep the old
+request/response vocabulary importable for older callers.
+"""
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 
 class ResearchRequest(BaseModel):
-    """What CompetitorEngine sends to WebHunter."""
+    """Legacy research request (old WebHunter wire vocabulary)."""
 
     business: dict[str, Any] = Field(
         description="Business profile (FormInput shape) to research"
@@ -17,7 +22,7 @@ class ResearchRequest(BaseModel):
 
 
 class ResearchResponse(BaseModel):
-    """What CompetitorEngine expects back from WebHunter."""
+    """Legacy research response (old WebHunter wire vocabulary)."""
 
     results: dict[str, dict[str, Any]] = Field(
         default_factory=dict,

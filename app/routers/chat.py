@@ -18,8 +18,9 @@ router = APIRouter(prefix="/api/v1", tags=["chat"])
     summary="Chat follow-up",
     description=(
         "Conversational follow-up after an Overview. CompetitorEngine "
-        "asks LLMPing whether fresh research is needed, calls WebHunter "
-        "if so, and returns a clean answer plus optional mini-charts."
+        "asks LLMPing whether fresh research is needed, runs the internal "
+        "research pipeline if so, and returns a clean answer plus optional "
+        "mini-charts."
     ),
 )
 async def chat(request: ChatRequest) -> ChatResponse:

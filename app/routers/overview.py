@@ -18,9 +18,10 @@ router = APIRouter(prefix="/api/v1", tags=["overview"])
     status_code=status.HTTP_200_OK,
     summary="Run competitive analysis (Overview)",
     description=(
-        "Submit business form data. CompetitorEngine orchestrates "
-        "WebHunter for fresh research and LLMPing for reasoning, "
-        "then returns a complete structured analysis."
+        "Submit business form data. CompetitorEngine runs bounded "
+        "internal research (Jina AI, Firecrawl, Crawl4AI) and uses "
+        "LLMPing for reasoning, then returns a complete structured "
+        "analysis."
     ),
 )
 async def analyze_business(form_input: FormInput) -> AnalysisResult:

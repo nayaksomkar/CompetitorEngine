@@ -1,4 +1,4 @@
-# Parser.md — Dynamic Data, Partial Results & UI Data Flow
+# PARSER.md — Dynamic Data, Partial Results & UI Data Flow
 
 ## 1. Core Objective
 
@@ -349,16 +349,7 @@ The sample data (perfume/protein) demonstrates the UI structure — the parser m
   "recommendations": ["InsightItem"],
   "actionPlan": ["ActionPlanItem"],
   "reports": ["Report"],
-  "charts": {
-    "marketShare": "ChartData",
-    "marketSharePie": "ChartData",
-    "growth": "ChartData",
-    "growthPie": "ChartData",
-    "pricing": "ChartData",
-    "pricingPie": "ChartData",
-    "featureAdoption": "ChartData",
-    "featureAdoptionPie": "ChartData"
-  },
+  "charts": [ /* ChartData[] */ ],
   "swot": "SWOT",
   "sources": ["Source"],
   "conversation": ["ChatMessage"]
@@ -701,16 +692,7 @@ Update browser instance context (see Section 7).
     "recommendations": ["InsightItem"],
     "actionPlan": ["ActionPlanItem"],
     "reports": ["Report"],
-    "charts": {
-      "marketShare": "ChartData",
-      "marketSharePie": "ChartData",
-      "growth": "ChartData",
-      "growthPie": "ChartData",
-      "pricing": "ChartData",
-      "pricingPie": "ChartData",
-      "featureAdoption": "ChartData",
-      "featureAdoptionPie": "ChartData"
-    },
+    "charts": [ /* ChartData[] */ ],
     "swot": "SWOT",
     "sources": ["Source"],
     "conversation": ["ChatMessage"]
@@ -749,7 +731,6 @@ Update browser instance context (see Section 7).
 ### 7.1 Storage
 
 Use `sessionStorage` (cleared when tab/browser closes):
-
 ```typescript
 const CONTEXT_KEY = 'competitor_analysis_context';
 ```
@@ -779,9 +760,29 @@ const CONTEXT_KEY = 'competitor_analysis_context';
     "included": ["what to include"],
     "excluded": ["what to exclude"]
   },
-  "keywords": ["compact", "keyword", "list"]
+  "keywords": ["compact", "keyword", "list"],
+  "research": {
+    "questions": ["focused research question"],
+    "search_queries": ["executed search query"],
+    "verified_claims": [
+      { "entity": "string", "metric_name": "string", "value": 0, "unit": "string", "reporting_period": "string", "geography": "string", "source_url": "string" }
+    ],
+    "graphs": [
+      { "title": "string", "graph_type": "line", "units": "string", "completeness": "complete|partial" }
+    ],
+    "sources": [ { "title": "string", "url": "string" } ],
+    "pages_scraped": 3,
+    "graph_generation_status": "completed|insufficient_evidence|no_numerical_evidence|not_requested",
+    "status": "completed|partial|failed|skipped",
+    "stages": { "planning": "completed", "search": "completed", "scraping": "completed", "verification": "completed", "graph_generation": "completed" }
+  }
 }
 ```
+
+The `research` block is compact provenance (questions, verified metrics, graph
+summaries, source references) — not chart data. Echoing it back lets the
+orchestrator reuse verified evidence on follow-ups instead of re-running the
+same searches.
 
 ### 7.3 What to Store
 
@@ -793,6 +794,7 @@ const CONTEXT_KEY = 'competitor_analysis_context';
 | Active constraints | "exclude X", "focus on Y" |
 | Current focus | Which entity is active |
 | Keyword tags | 5-10 compact keywords |
+| Research summary | questions, verified claims, graph titles, source URLs |
 
 ### 7.4 What NOT to Store
 
@@ -800,7 +802,7 @@ const CONTEXT_KEY = 'competitor_analysis_context';
 - Complete AnalysisData payload
 - Raw user messages
 - Generated reports/insights text
-- Chart data (regenerate on demand)
+- Full chart datasets / scraped page bodies (only compact research summaries)
 - Sensitive business data beyond session
 
 ### 7.5 Context Update Strategy
@@ -828,7 +830,7 @@ Overwrite (don't append) Context in sessionStorage
 | "it" / "that one" | Use `context.entities.focus` |
 | "the cheaper one" | Find lowest `priceMonthly` in current data |
 | "the leader" | Find competitor with `marketPosition: "Leader"` |
-| "compare them" | Use last two entities mentioned |
+| "compare them" | Use last two entities mentioned in the session |
 | "remove that" | Remove from context.entities |
 | "add X" | Add to context.entities (if < 3), trigger regeneration |
 | "the other one" | Use non-focus entity from context |

@@ -1,17 +1,15 @@
 FROM python:3.11-slim
 
 LABEL org.opencontainers.image.title="CompetitorEngine" \
-      org.opencontainers.image.description="Competitor analysis orchestrator (WebHunter + LLMPing)" \
+      org.opencontainers.image.description="Competitor analysis orchestrator (internal research + LLMPing)" \
       org.opencontainers.image.source="https://github.com/your-org/CompetitorEngine" \
       org.opencontainers.image.licenses="MIT"
 
 WORKDIR /app
 
-# Deployed upstreams (public service URLs, no secrets). Render builds this
-# image without dashboard env vars, so the running service gets the real
-# endpoints directly and skips local/Docker discovery entirely.
+# LLMPing is the only external service. Web research is performed in-process
+# through provider APIs (Jina AI, Firecrawl, Crawl4AI) configured by env vars.
 ENV LLMPING_URL=https://llmping.onrender.com
-ENV WEBHUNTER_URL=https://webhunter-1v83.onrender.com
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

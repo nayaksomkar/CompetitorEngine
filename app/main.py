@@ -11,7 +11,6 @@ from app.routers.chat import router as chat_router
 from app.routers.overview import router as overview_router
 from app.routers.parser import router as parser_router
 from app.services.llmping_client import LLMPingClient
-from app.services.webhunter_client import WebHunterClient
 
 # Configure structlog
 structlog.configure(
@@ -37,38 +36,36 @@ logger = structlog.get_logger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: resolve sibling service URLs via discovery.
+    """Startup: resolve the LLMPing service URL via discovery.
 
-    Discovery is non-blocking on the request path — clients will also
-    resolve lazily on first call if startup resolution fails. The
-    lifespan here just warms the cache so `/` can report resolved
-    URLs and operators can see them in the logs immediately.
+    Discovery is non-blocking on the request path — the LLMPing client
+    also resolves lazily on first call if startup resolution fails.
+    Research runs in-process and needs no upstream resolution.
     """
     llmping = LLMPingClient()
-    webhunter = WebHunterClient()
     try:
         llm_url = await llmping.resolve()
-        wh_url = await webhunter.resolve()
         if llm_url:
             logger.info("upstream_resolved", service="llmping", url=llm_url)
         else:
             logger.warning("upstream_unresolved", service="llmping")
-        if wh_url:
-            logger.info("upstream_resolved", service="webhunter", url=wh_url)
-        else:
-            logger.warning("upstream_unresolved", service="webhunter")
+        logger.info(
+            "research_provider_mode",
+            mode="internal",
+            providers="jina,firecrawl,crawl4ai",
+        )
     finally:
         await llmping.close()
-        await webhunter.close()
     yield
 
 
 app = FastAPI(
     title="CompetitorEngine",
     description=(
-        "Pure orchestrator. Delegates research to WebHunter and "
-        "reasoning to LLMPing via HTTP. Auto-discovers sibling "
-        "services when LLMPING_URL / WEBHUNTER_URL are not set."
+        "Competitive-analysis orchestrator. Runs bounded web research "
+        "internally through Jina AI, Firecrawl, and Crawl4AI, and "
+        "delegates reasoning to LLMPing via HTTP. Auto-discovers the "
+        "LLMPing service when LLMPING_URL is not set."
     ),
     version="2.1.0",
     docs_url="/docs",
@@ -116,7 +113,7 @@ async def root():
         },
         "upstream": {
             "llmping": settings.llmping_url,
-            "webhunter": settings.webhunter_url,
+            "research": "internal (jina,firecrawl,crawl4ai)",
         },
         "upstream_resolved": resolved,
         "discovery": {

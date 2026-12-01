@@ -308,7 +308,7 @@ def assert_canonical_envelope(payload: dict) -> None:
     }
     assert set(payload["context_update"]) == {
         "version", "business", "entities", "result_meta",
-        "constraints", "keywords",
+        "constraints", "keywords", "research",
     }
     assert set(payload["ui_state"]) == {
         "active_tab", "highlighted_entities", "result_counts",

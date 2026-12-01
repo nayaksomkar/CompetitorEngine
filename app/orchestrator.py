@@ -4,7 +4,7 @@ CompetitorEngine — pure orchestrator.
 This module does no reasoning, no prompting, no scraping. Its only
 job is to:
   1. Decide what information the user's request needs.
-  2. Call WebHunter for fresh external research when needed.
+  2. Call the internal research module for fresh external research when needed.
   3. Call LLMPing to reason over that context.
   4. Validate and normalize the response into a clean
       frontend-ready shape.
@@ -18,11 +18,12 @@ Parser-driven flow (PARSER.md):
 
 The "Ask About Any Company" flow (ORCHESTRATOR.md §5):
   For question/compare/explain intents that name a company not
-  in the session context, the orchestrator searches WebHunter,
-  asks LLMPing to extract a strict profile, and returns the
-  merged result in an `answer` block — writing the new entity
-  into the compact context (evicting the oldest active entity
-  when the 3-company cap is hit).
+  in the session context, the orchestrator searches via the
+  research module (Jina AI, Firecrawl, Crawl4AI), asks LLMPing
+  to extract a strict profile, and returns the merged result in
+  an `answer` block — writing the new entity into the compact
+  context (evicting the oldest active entity when the 3-company
+  cap is hit).
 """
 from __future__ import annotations
 
@@ -92,10 +93,11 @@ from app.schemas.output import (
     UIState,
 )
 from app.services.llmping_client import LLMPingClient, LLMPingError
-from app.services.webhunter_client import (
+from app.services.research import (
     LOOKUP_HTTP_TIMEOUT_S,
-    WebHunterClient,
-    WebHunterError,
+    ResearchClient as WebHunterClient,
+    ResearchError as WebHunterError,
+    build_analysis_brief,
 )
 
 logger = structlog.get_logger(__name__)
@@ -113,7 +115,11 @@ def get_resolved_upstreams() -> dict[str, str | None]:
     call (lazy resolution). `None` means discovery hasn't run yet or
     no candidate answered.
     """
-    return dict(_resolved_upstreams)
+    # Filter out any non-string values (e.g., mock objects from tests)
+    return {
+        k: v if isinstance(v, str) or v is None else None
+        for k, v in _resolved_upstreams.items()
+    }
 
 
 # 24h TTL cache for evicted entity profiles (ORCHESTRATOR.md §8.4).
@@ -147,14 +153,14 @@ _SINGLE_OP_MAX_RETRIES = 1
 _SINGLE_OP_RETRY_DELAY_S = 0.5
 
 # Per-entity lookup retry policy (ORCHESTRATOR.md §7.1):
-# WebHunter search 2 retries / 1s; LLMPing extraction 2 retries / 500ms.
+# Research module search 2 retries / 1s; LLMPing extraction 2 retries / 500ms.
 _LOOKUP_WH_RETRIES = 2
 _LOOKUP_WH_DELAY_S = 1.0
 _LOOKUP_LLM_RETRIES = 2
 _LOOKUP_LLM_DELAY_S = 0.5
 
-# Total wall-time budget for the WebHunter retry loop. Measured
-# legacy WebHunter latency: ~7s on fast transient failures,
+# Total wall-time budget for the research retry loop. Measured
+# legacy provider latency: ~7s on fast transient failures,
 # ~27-50s on successful crawls. Retrying fast failures is cheap
 # and genuinely helps (upstream search flakiness is transient);
 # retrying slow timeouts burns the request budget, so once the
@@ -165,7 +171,7 @@ _LOOKUP_LLM_DELAY_S = 0.5
 _LOOKUP_WH_BUDGET_S = 130.0
 _LOOKUP_OPERATION_TIMEOUT_S = 80.0
 
-# Lookup budget: cap each request at 3 WebHunter searches so one
+# Lookup budget: cap each request at 3 research searches so one
 # user message naming 3 new companies stays under the cap (§12).
 _MAX_LOOKUP_BUDGET = 3
 
@@ -216,7 +222,7 @@ _METRIC_PATTERNS: tuple[tuple[str, str], ...] = (
 def _detect_metric(message: str) -> str:
     """Return the metric the user asked about, if any.
 
-    Maps a free-text question onto one of the WebHunter §5.1
+    Maps a free-text question onto one of the research §5.1
     query templates so the upstream research targets the
     requested data point. Defaults to a generic profile.
     """
@@ -238,7 +244,7 @@ class _ResolvedEntities:
     context_update: dict[str, Any] | None = None
     mentions: list[str] = field(default_factory=list)
     # True when at least one named entity needed a fresh
-    # WebHunter/LLMPing lookup (vs. pure context question).
+    # research/LLMPing lookup (vs. pure context question).
     attempted: bool = False
 
     @property
@@ -267,20 +273,28 @@ class Orchestrator:
         self.webhunter = webhunter or WebHunterClient()
         # If the caller supplied pre-configured clients with explicit
         # URLs, surface those immediately. Otherwise schedule a
-        # non-blocking discovery pass so operators can see resolved
-        # URLs in container logs without paying for them at request
-        # time. Use getattr for tolerance to spec-based mocks in tests.
+        # non-blocking discovery pass for LLMPing only.
         llm_url = getattr(self.llmping, "base_url", "") or ""
-        wh_url = getattr(self.webhunter, "base_url", "") or ""
-        if llm_url:
+        if isinstance(llm_url, str) and llm_url:
             _resolved_upstreams["llmping"] = llm_url
-        if wh_url:
-            _resolved_upstreams["webhunter"] = wh_url
-        if not llm_url or not wh_url:
+        # Research runs in-process. Retain the legacy "webhunter" key for
+        # observability, recording an explicitly supplied base URL when
+        # present (compatibility shims/tests) and otherwise marking it
+        # internal.
+        research_url = getattr(self.webhunter, "base_url", "") or ""
+        if (
+            isinstance(research_url, str)
+            and research_url
+            and research_url != "internal (research module)"
+        ):
+            _resolved_upstreams["webhunter"] = research_url
+        else:
+            _resolved_upstreams["webhunter"] = "internal (research module)"
+        if not (isinstance(llm_url, str) and llm_url):
             self._kickoff_resolution()
 
     def _kickoff_resolution(self) -> None:
-        """Schedule a background resolution pass. Safe to call repeatedly."""
+        """Schedule a background resolution pass for LLMPing only. Safe to call repeatedly."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -288,7 +302,7 @@ class Orchestrator:
         loop.create_task(self._resolve_upstreams())
 
     async def _resolve_upstreams(self) -> None:
-        """Resolve both upstreams in parallel; record results.
+        """Resolve LLMPing upstream; record result.
 
         Never raises — failure to resolve is logged but does not block
         request handling. Per-request calls will trigger lazy
@@ -296,20 +310,13 @@ class Orchestrator:
         fault-tolerance paths.
         """
         try:
-            llm_url, wh_url = await asyncio.gather(
-                self.llmping.resolve(),
-                self.webhunter.resolve(),
-            )
+            llm_url = await self.llmping.resolve()
             if llm_url:
                 _resolved_upstreams["llmping"] = llm_url
                 logger.info("upstream_resolved", service="llmping", url=llm_url)
             else:
                 logger.warning("upstream_unresolved", service="llmping")
-            if wh_url:
-                _resolved_upstreams["webhunter"] = wh_url
-                logger.info("upstream_resolved", service="webhunter", url=wh_url)
-            else:
-                logger.warning("upstream_unresolved", service="webhunter")
+            # Research module is internal — no resolution needed
         except Exception as e:  # pragma: no cover — defensive
             logger.warning("upstream_resolution_error", error=str(e))
 
@@ -319,10 +326,11 @@ class Orchestrator:
         form_input: FormInput,
         requested_count: int = _MAX_DYNAMIC_COMPANIES,
         provider_failures: list[str] | None = None,
+        existing_context: dict[str, Any] | None = None,
     ) -> AnalysisResult:
         """
         Full competitive analysis pipeline:
-          WebHunter (fresh research) → LLMPing (synthesis) →
+          Research module (fresh research) → LLMPing (synthesis) →
           validate → AnalysisResult.
         """
         start = time.time()
@@ -333,18 +341,30 @@ class Orchestrator:
 
         business = form_input.model_dump()
 
-        # Decide what research areas to request from WebHunter.
+        # Decide what research areas to request from the research module.
         research_types = self._plan_research(form_input)
         log.info("research_planned", types=research_types)
 
-        # 1. External research.
+        # 1. External research. When a prior analysis exists (regenerate /
+        #    refine re-runs), the planner sees it so it can avoid repeating
+        #    questions and queries that were already answered.
+        prior_research = self._research_context_from_analysis(existing_context)
         research: dict[str, Any] = {}
+        research_metadata: dict[str, Any] = {}
         if research_types:
             try:
                 research = await self.webhunter.research(
                     business=business,
                     research_types=research_types,
+                    existing_context=existing_context,
+                    prior_research=prior_research,
                 )
+                # Keep provenance out of the LLMPing synthesis payload;
+                # it is returned to the client as response metadata.
+                if isinstance(research, dict):
+                    raw_metadata = research.pop("_research_metadata", {})
+                    if isinstance(raw_metadata, dict):
+                        research_metadata = raw_metadata
                 batch_statuses = research.get("batch_statuses")
                 if isinstance(batch_statuses, dict):
                     for topic, status in batch_statuses.items():
@@ -407,12 +427,26 @@ class Orchestrator:
                 research = {}
 
         # 2. Reasoning over the gathered context.
+        #
+        # The synthesis LLM never receives full scraped pages. It gets
+        # provider sources plus a verified brief (claims, graph data and
+        # short excerpts) built from the research metadata.
+        research_for_llm = self._compact_research_for_llm(
+            research, research_metadata
+        )
+        analysis_brief = build_analysis_brief(research_metadata)
         payload = {
             "task": "full_analysis",
             "session_id": str(uuid.uuid4()),
             "context": {
                 "business": business,
-                "research": research,
+                "research": research_for_llm,
+            },
+            "verified_evidence": analysis_brief,
+            "output_instructions": {
+                "use_verified_claims_as_facts": True,
+                "distinguish_inference_from_fact": True,
+                "do_not_invent_missing_metrics": True,
             },
             "requested_count": requested_count,
             "required_outputs": OVERVIEW_REQUIRED_OUTPUTS,
@@ -430,7 +464,19 @@ class Orchestrator:
             llm_response=llm_response,
             research=research,
             processing_time_ms=int((time.time() - start) * 1000),
+            research_metadata=research_metadata,
         )
+        # Surface the dedicated graph-generator output as renderable
+        # charts, and derive tables from verified claims when the LLM
+        # did not provide comparisons.
+        result.charts = self._merge_research_charts(
+            result.charts,
+            self._charts_from_research(research_metadata),
+        )
+        if not result.comparisons:
+            result.comparisons = self._comparisons_from_research(
+                research_metadata
+            )
         result = self._normalize_result(result)
 
         log.info(
@@ -450,7 +496,7 @@ class Orchestrator:
         fresh_research: dict[str, Any] | None = None,
     ) -> ChatResponse:
         """
-        Conversational follow-up. Decides whether to call WebHunter
+        Conversational follow-up. Decides whether to call the research module
         for fresh research or just hand the existing context to
         LLMPing. Sessions are owned by LLMPing — we just forward
         the session_id.
@@ -480,25 +526,73 @@ class Orchestrator:
         research_types = decision.get("research_plan") or []
         include_viz = bool(decision.get("wants_visualizations"))
 
-        # 2. Optionally call WebHunter.
+        # Reuse verified research already present in the analysis context.
+        prior_research = self._research_context_from_analysis(current_analysis)
+        prior_sources = self._sources_from_research_context(prior_research)
+
+        # 2. Optionally call research module.
         research_data = fresh_research or {}
+        research_metadata: dict[str, Any] = {}
         if needs_research and research_types and not fresh_research:
+            business = dict(
+                (current_analysis or {}).get("profile") or {}
+            )
+            business.setdefault("user_query", message)
             try:
                 research_data = await self.webhunter.research(
-                    business=(current_analysis or {}).get("profile") or {},
+                    business=business,
                     research_types=research_types,
+                    existing_context=current_analysis,
+                    prior_research=prior_research,
+                    allow_no_research=True,
                 )
             except WebHunterError as e:
-                log.warning("webhunter_chat_failed", error=str(e))
+                log.warning("research_chat_failed", error=str(e))
                 research_data = {}
 
-        # 3. Get the answer from LLMPing.
+        # Keep internal provenance out of the LLMPing payload; surface it
+        # on the response instead.
+        if isinstance(research_data, dict):
+            raw_metadata = research_data.get("_research_metadata")
+            if isinstance(raw_metadata, dict):
+                research_metadata = raw_metadata
+            research_data = {
+                key: value
+                for key, value in research_data.items()
+                if key != "_research_metadata"
+            }
+
+        research_context = self._merge_research_contexts(
+            prior_research,
+            (
+                self._research_context_from_analysis(
+                    {"metadata": research_metadata}
+                )
+                if research_metadata
+                else {}
+            ),
+        )
+        prior_sources = self._sources_from_research_context(research_context)
+
+        # Never send full scraped bodies to the chat LLM.
+        compact_research = self._compact_research_for_llm(
+            research_data, research_metadata
+        )
+
+        # 3. Get the answer from LLMPing. The verified brief lets the
+        #    model explain existing numbers without re-researching.
         answer_payload = {
             "task": "answer_question",
             "session_id": sid,
             "message": message,
             "current_context": current_analysis,
-            "fresh_research": research_data,
+            "fresh_research": compact_research,
+            "research_context": research_context,
+            "output_instructions": {
+                "use_verified_claims_as_facts": True,
+                "distinguish_inference_from_fact": True,
+                "do_not_invent_missing_metrics": True,
+            },
             "include_visualizations": include_viz,
         }
         llm_response = await self.llmping.chat(answer_payload)
@@ -515,9 +609,12 @@ class Orchestrator:
             metric_cards=self._sanitize_metric_cards(
                 llm_response.get("metric_cards")
             ),
-            sources=self._sanitize_sources(
-                llm_response.get("sources"), research_data
+            sources=self._merge_sources(
+                self._sanitize_sources(None, research_data),
+                prior_sources,
             ),
+            research=research_metadata,
+            research_context=research_context,
         )
 
     # ── Parser-driven execution (PARSER.md) ────────────────────
@@ -605,6 +702,11 @@ class Orchestrator:
                     form_input,
                     requested_count=requested_count,
                     provider_failures=provider_failures,
+                    existing_context=(
+                        parser_input.current_analysis
+                        if isinstance(parser_input.current_analysis, dict)
+                        else None
+                    ),
                 )
                 break
             except LLMPingError as e:
@@ -639,7 +741,7 @@ class Orchestrator:
         missing_data.extend(
             MissingData(
                 field="research",
-                reason=f"WebHunter research failed: {failure}",
+                reason=f"Research failed: {failure}",
                 severity="warning",
             )
             for failure in provider_failures
@@ -737,6 +839,13 @@ class Orchestrator:
         derived_charts, derived_names = self._derive_charts(result)
         if derived_charts:
             result.charts = result.charts + derived_charts
+        research_meta = result.metadata.research or {}
+        for graph in research_meta.get("graphs") or []:
+            if not isinstance(graph, dict):
+                continue
+            title = str(graph.get("title") or "").strip()
+            if title and title not in derived_names:
+                derived_names.append(title)
 
         entity_statuses = self._track_entity_statuses(result, form_input)
         for lookup_status in lookup_statuses:
@@ -768,7 +877,10 @@ class Orchestrator:
 
         # Build compact context update for the parser.
         context_update = self._build_context_update(
-            form_input, result, requested_count
+            form_input,
+            result,
+            requested_count,
+            research_metadata=result.metadata.research,
         )
 
         # Result counts for UI.
@@ -820,7 +932,7 @@ class Orchestrator:
 
         if not resolved.attempted:
             # Pure context question (§4.3: "If it references existing
-            # context → answer from context"). No WebHunter calls.
+            # context → answer from context"). No research calls.
             chat_result = await self.chat(
                 session_id=parser_input.session_id,
                 message=message,
@@ -832,6 +944,7 @@ class Orchestrator:
                 comparedTo=[],
                 question=message or None,
                 sources=chat_result.sources,
+                research=chat_result.research_context,
             )
             counts = ResultCounts(
                 requested=len(resolved.mentions),
@@ -893,6 +1006,11 @@ class Orchestrator:
             ),
             displayed=len(entities),
         )
+        answer_research = self._research_context_from_analysis(current)
+        if not answer_research and isinstance(resolved.context_update, dict):
+            answer_research = self._research_context_from_analysis(
+                {"metadata": resolved.context_update}
+            )
         return ParserOutput(
             intent=parser_input.intent,
             status="partial" if missing else "success",
@@ -903,6 +1021,7 @@ class Orchestrator:
                 comparedTo=compared,
                 question=message or None,
                 sources=all_sources,
+                research=answer_research,
             ),
             missing_data=missing,
             context_update=self._context_from_dict(resolved.context_update),
@@ -1420,9 +1539,9 @@ class Orchestrator:
 
         Each named entity is either `in_context` (cached profile
         from the current analysis or the 24h evicted-profile cache)
-        or `needs_lookup` (fresh WebHunter search → LLMPing
+        or `needs_lookup` (fresh research search → LLMPing
         extraction). Lookups run in parallel, capped at
-        `_MAX_LOOKUP_BUDGET` WebHunter searches per request (§12).
+        `_MAX_LOOKUP_BUDGET` research searches per request (§12).
         """
         message = parser_input.message or ""
         context = parser_input.context_update
@@ -1466,7 +1585,7 @@ class Orchestrator:
         resolved.attempted = True
 
         # Preserve what the user actually asked for: a market-share
-        # question must drive a market-share WebHunter query, not a
+        # question must drive a market-share research query, not a
         # generic profile search (§7 entity/question alignment).
         metric = _detect_metric(message)
         if metric != "profile":
@@ -1499,11 +1618,11 @@ class Orchestrator:
                 )
                 continue
             if res is None:
-                # WebHunter never returned usable sources — the
+                # Research module never returned usable sources — the
                 # entity failed. Skip it and report (§7.2 failure
                 # isolation). Cause is genuinely ambiguous
                 # (transport timeout, upstream-reported failure,
-                # or zero results — WebHunter search flakiness was
+                # or zero results — search flakiness was
                 # observed to be transient), so the report names
                 # all three instead of guessing "timeout".
                 resolved.missing_data.append(
@@ -1511,7 +1630,7 @@ class Orchestrator:
                         field=f"competitors[{company}]",
                         reason=(
                             f"No sources found for {company} after "
-                            f"{_LOOKUP_WH_RETRIES + 1} WebHunter "
+                            f"{_LOOKUP_WH_RETRIES + 1} research "
                             f"attempts (timeout, upstream error, or "
                             f"no results)"
                         ),
@@ -1588,7 +1707,7 @@ class Orchestrator:
     ) -> _LookupOutcome:
         """Look up a single company (§5.1 steps 2-3).
 
-        WebHunter search (2 retries / 1s) → LLMPing extraction
+        Research search (2 retries / 1s) → LLMPing extraction
         (2 retries / 500ms, fallback: raw sources only). The outcome
         distinguishes an empty search from provider, timeout, and
         malformed-response failures while retaining usable evidence.
@@ -1608,7 +1727,7 @@ class Orchestrator:
                 # retries would push the request past platform
                 # limits. Report what failed instead.
                 log.warning(
-                    "lookup_webhunter_budget_exhausted",
+                    "lookup_research_budget_exhausted",
                     attempts_left=_LOOKUP_WH_RETRIES - attempt + 1,
                 )
                 break
@@ -1621,7 +1740,7 @@ class Orchestrator:
             except WebHunterError as e:
                 search_errors.append(str(e))
                 log.warning(
-                    "lookup_webhunter_failed",
+                    "lookup_research_failed",
                     attempt=attempt,
                     error=str(e),
                 )
@@ -1639,16 +1758,16 @@ class Orchestrator:
             )
             status = "timed_out" if timed_out else "provider_failed"
             reason = (
-                f"WebHunter timed out while researching {company}."
+                f"Research timed out while researching {company}."
                 if timed_out
-                else f"WebHunter failed while researching {company}: "
+                else f"Research failed while researching {company}: "
                 f"{search_errors[-1] if search_errors else 'no usable response'}"
             )
             return _LookupOutcome(status=status, reason=reason)
         if not isinstance(sources, list):
             return _LookupOutcome(
                 status="malformed",
-                reason=f"WebHunter returned malformed sources for {company}.",
+                reason=f"Research returned malformed sources for {company}.",
             )
         valid_sources = [
             source for source in sources
@@ -1657,7 +1776,7 @@ class Orchestrator:
         if not valid_sources:
             return _LookupOutcome(
                 status="malformed",
-                reason=f"WebHunter returned unusable sources for {company}.",
+                reason=f"Research returned unusable sources for {company}.",
             )
         sources = valid_sources
 
@@ -1922,7 +2041,7 @@ class Orchestrator:
                 if i > 0:  # skip sentence-initial words
                     # Strip sentence punctuation riding on the
                     # last token ("Spotify." → "Spotify") so the
-                    # WebHunter query and relevance needle stay
+                    # research query and relevance needle stay
                     # clean.
                     candidate = " ".join(tokens[i : j + 1]).rstrip(
                         ".,;:!?"
@@ -2724,6 +2843,7 @@ class Orchestrator:
         form_input: FormInput,
         result: AnalysisResult,
         requested_count: int,
+        research_metadata: dict[str, Any] | None = None,
     ) -> ContextUpdate:
         """Build compact context update for the parser to store."""
         competitor_ids = [
@@ -2740,6 +2860,14 @@ class Orchestrator:
             )
         )
         keywords = [k for k in keywords if k][:10]  # Cap at 10
+
+        research_context = (
+            self._research_context_from_analysis(
+                {"metadata": {"research": research_metadata}}
+            )
+            if research_metadata
+            else {}
+        )
 
         return ContextUpdate(
             business={
@@ -2767,6 +2895,7 @@ class Orchestrator:
                 "excluded": [],
             },
             keywords=keywords,
+            research=research_context,
         )
 
     def _build_form_from_parser(
@@ -2909,7 +3038,7 @@ class Orchestrator:
 
     # ── Internals ──────────────────────────────────────────────
     def _plan_research(self, form_input: FormInput) -> list[str]:
-        """Decide which research areas to request from WebHunter."""
+        """Decide which research areas to request from the research module."""
         explicit = [
             g.strip().casefold()
             for g in (form_input.research_goals or [])
@@ -2979,6 +3108,7 @@ class Orchestrator:
         llm_response: dict[str, Any],
         research: dict[str, Any],
         processing_time_ms: int,
+        research_metadata: dict[str, Any] | None = None,
     ) -> AnalysisResult:
         """Validate LLMPing's response and assemble AnalysisResult.
 
@@ -3441,7 +3571,10 @@ class Orchestrator:
             sources=self._sanitize_sources(
                 llm_response.get("sources"), research
             ),
-            metadata=Metadata(processing_time_ms=processing_time_ms),
+            metadata=Metadata(
+                processing_time_ms=processing_time_ms,
+                research=research_metadata or {},
+            ),
             businessName=form_input.business_name,
             industry=form_input.industry,
             idea=form_input.idea,
@@ -3869,6 +4002,488 @@ class Orchestrator:
         return "Comparison of " + " vs ".join(e.name for e in entities)
 
     # ── Sanitizers ─────────────────────────────────────────────
+    # ── Research → response mapping ────────────────────────────
+
+    @staticmethod
+    def _compact_source_record(raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        url = str(raw.get("url") or raw.get("source") or "").strip()
+        title = str(raw.get("title") or "").strip()
+        if not url and not title:
+            return None
+        return {
+            "url": url,
+            "title": title,
+            "publisher": str(raw.get("publisher") or ""),
+            "date": str(raw.get("date") or ""),
+            "snippet": str(raw.get("snippet") or "")[:600],
+        }
+
+    def _compact_research_for_llm(
+        self,
+        research: dict[str, Any] | None,
+        research_metadata: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Replace full scraped bodies with compact, verified evidence.
+
+        The extraction/verification stages already consumed the full
+        Markdown. Sending it again to the synthesis LLM wastes tokens
+        and risks the model re-deriving unverified numbers.
+        """
+        research = research if isinstance(research, dict) else {}
+        metadata = (
+            research_metadata if isinstance(research_metadata, dict) else {}
+        )
+        excerpts_by_url: dict[str, list[str]] = {}
+        for item in metadata.get("evidence") or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("source_url") or "").strip()
+            if not url:
+                continue
+            excerpts_by_url[url] = [
+                str(excerpt)[:500]
+                for excerpt in (item.get("excerpts") or [])[:3]
+            ]
+
+        results: dict[str, Any] = {}
+        raw_results = research.get("results")
+        if isinstance(raw_results, dict):
+            for topic, item in raw_results.items():
+                if not isinstance(item, dict):
+                    continue
+                sources = [
+                    compact
+                    for compact in (
+                        self._compact_source_record(source)
+                        for source in item.get("sources") or []
+                    )
+                    if compact is not None
+                ][:10]
+                results[str(topic)] = {
+                    "sources": sources,
+                    "stats": item.get("stats") or {},
+                    "query": str(item.get("query") or ""),
+                }
+
+        crawled: list[dict[str, Any]] = []
+        raw_block = research.get("raw")
+        if isinstance(raw_block, dict):
+            for item in raw_block.get("crawled_contents") or []:
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("url") or "").strip()
+                crawled.append(
+                    {
+                        "url": url,
+                        "title": str(item.get("title") or ""),
+                        "published_date": str(item.get("published_date") or ""),
+                        "verification_status": str(
+                            item.get("verification_status") or ""
+                        ),
+                        "relevance_score": item.get("relevance_score"),
+                        "excerpts": excerpts_by_url.get(url, [])[:3],
+                    }
+                )
+
+        search_results = [
+            compact
+            for compact in (
+                self._compact_source_record(item)
+                for item in (
+                    (raw_block or {}).get("search_results") or []
+                    if isinstance(raw_block, dict)
+                    else []
+                )
+            )
+            if compact is not None
+        ][:10]
+
+        return {
+            "results": results,
+            "raw": {
+                "search_results": search_results,
+                "crawled_contents": crawled,
+            },
+        }
+
+    def _merge_research_charts(
+        self,
+        existing: list[ChartData],
+        derived: list[ChartData],
+    ) -> list[ChartData]:
+        """Append research graphs without duplicating LLM charts."""
+        out = list(existing)
+        seen = {
+            (chart.title.strip().lower(), chart.kind.strip().lower())
+            for chart in out
+        }
+        for chart in derived:
+            key = (chart.title.strip().lower(), chart.kind.strip().lower())
+            if key in seen:
+                continue
+            out.append(chart)
+            seen.add(key)
+        return out
+
+    def _charts_from_research(
+        self,
+        research_metadata: dict[str, Any] | None,
+    ) -> list[ChartData]:
+        """Convert verified graph-generator output into ChartData."""
+        if not isinstance(research_metadata, dict):
+            return []
+        charts: list[ChartData] = []
+        for graph in (research_metadata.get("graphs") or [])[:5]:
+            if not isinstance(graph, dict):
+                continue
+            kind = str(graph.get("graph_type") or graph.get("kind") or "bar").lower()
+            if kind not in {"bar", "line", "pie", "scatter"}:
+                continue
+            series: list[ChartSeries] = []
+            total_points = 0
+            for index, raw_series in enumerate(graph.get("series") or []):
+                if not isinstance(raw_series, dict):
+                    continue
+                name = str(
+                    raw_series.get("name") or f"series-{index + 1}"
+                ).strip()
+                points: list[ChartPoint] = []
+                for point_index, raw_point in enumerate(
+                    raw_series.get("data") or []
+                ):
+                    if not isinstance(raw_point, dict):
+                        continue
+                    value = raw_point.get("value")
+                    if (
+                        not isinstance(value, (int, float))
+                        or isinstance(value, bool)
+                        or not math.isfinite(float(value))
+                    ):
+                        # Missing values stay missing; no zero fill.
+                        continue
+                    label = str(
+                        raw_point.get("period")
+                        or raw_point.get("label")
+                        or f"point-{point_index + 1}"
+                    )
+                    x_value = raw_point.get("x")
+                    points.append(
+                        ChartPoint(
+                            label=label,
+                            value=float(value),
+                            color=self._color_for(name),
+                            x=(
+                                float(x_value)
+                                if isinstance(x_value, (int, float))
+                                and not isinstance(x_value, bool)
+                                and math.isfinite(float(x_value))
+                                else None
+                            ),
+                        )
+                    )
+                if not points:
+                    continue
+                total_points += len(points)
+                series.append(
+                    ChartSeries(
+                        id=self._slugify(name) or f"series-{index + 1}",
+                        name=name,
+                        color=self._color_for(name),
+                        points=points,
+                    )
+                )
+            if total_points < 2 or not series:
+                continue
+            if kind == "pie":
+                if len(series) > 1:
+                    continue
+                values = [point.value for point in series[0].points]
+                if any(value < 0 for value in values) or sum(values) <= 0:
+                    continue
+            y_label = str(graph.get("y_label") or "").strip()
+            units = str(graph.get("units") or "").strip()
+            if units and units.lower() not in y_label.lower():
+                y_label = f"{y_label} ({units})".strip()
+            charts.append(
+                ChartData(
+                    title=str(graph.get("title") or "").strip() or "Research chart",
+                    kind=kind,
+                    xLabel=str(graph.get("x_label") or "").strip(),
+                    yLabel=y_label,
+                    series=series,
+                )
+            )
+        return charts
+
+    def _comparisons_from_research(
+        self,
+        research_metadata: dict[str, Any] | None,
+    ) -> list[ComparisonTable]:
+        """Build tables from verified claims when LLMPing returned none."""
+        if not isinstance(research_metadata, dict):
+            return []
+        claims = [
+            claim
+            for claim in research_metadata.get("numerical_claims") or []
+            if isinstance(claim, dict)
+        ]
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for claim in claims:
+            value = claim.get("value")
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(float(value))
+            ):
+                continue
+            entity = str(claim.get("entity") or "").strip()
+            metric = str(claim.get("metric_name") or "").strip()
+            if not entity or not metric:
+                continue
+            grouped.setdefault(metric.lower(), []).append(claim)
+
+        tables: list[ComparisonTable] = []
+        for metric, metric_claims in grouped.items():
+            entities = list(
+                dict.fromkeys(
+                    str(claim.get("entity"))
+                    for claim in metric_claims
+                    if claim.get("entity")
+                )
+            )
+            if len(entities) < 2 and len({
+                str(claim.get("reporting_period") or "")
+                for claim in metric_claims
+            }) < 2:
+                continue
+            rows: list[ComparisonRow] = []
+            periods = list(
+                dict.fromkeys(
+                    str(claim.get("reporting_period") or "Reported")
+                    for claim in metric_claims
+                )
+            )
+            for period in periods[:10]:
+                values: dict[str, str] = {}
+                for claim in metric_claims:
+                    claim_period = str(
+                        claim.get("reporting_period") or "Reported"
+                    )
+                    if claim_period != period:
+                        continue
+                    value = claim.get("value")
+                    unit = str(claim.get("unit") or "").strip()
+                    rendered = f"{float(value):g}"
+                    if unit:
+                        rendered = f"{rendered} {unit}"
+                    values[str(claim.get("entity"))] = rendered
+                if len(values) >= 2:
+                    rows.append(ComparisonRow(feature=period, values=values))
+            if not rows:
+                continue
+            tables.append(
+                ComparisonTable(
+                    title=f"{metric.replace('_', ' ').title()} comparison",
+                    entities=entities,
+                    rows=rows,
+                    explanation=(
+                        "Derived only from verified numerical claims; values "
+                        "are shown as reported by the cited sources."
+                    ),
+                )
+            )
+            if len(tables) >= 3:
+                break
+        return tables
+
+    def _research_context_from_analysis(
+        self,
+        current_analysis: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Extract compact, reusable research context from an analysis."""
+        if not isinstance(current_analysis, dict):
+            return {}
+        metadata = current_analysis.get("metadata")
+        research = (
+            metadata.get("research")
+            if isinstance(metadata, dict)
+            else current_analysis.get("research")
+        )
+        if not isinstance(research, dict) or not research:
+            return {}
+        # Accept both the full provenance shape (numerical_claims /
+        # evidence) and the compact context_update shape (verified_claims /
+        # sources) so echoed-back context round-trips.
+        claims = [
+            claim
+            for claim in (
+                research.get("numerical_claims")
+                or research.get("verified_claims")
+                or []
+            )
+            if isinstance(claim, dict)
+        ][:12]
+        graphs = [
+            graph
+            for graph in research.get("graphs") or []
+            if isinstance(graph, dict)
+        ][:5]
+        sources = [
+            {
+                "title": str(
+                    item.get("source_title") or item.get("title") or ""
+                ),
+                "url": str(item.get("source_url") or item.get("url") or ""),
+            }
+            for item in (
+                research.get("evidence") or research.get("sources") or []
+            )
+            if isinstance(item, dict)
+            and (item.get("source_url") or item.get("url"))
+        ][:5]
+        return {
+            "questions": [
+                str(question.get("question"))
+                for question in research.get("questions") or []
+                if isinstance(question, dict) and question.get("question")
+            ],
+            "search_queries": [
+                str(query)
+                for query in research.get("search_queries") or []
+                if str(query).strip()
+            ],
+            "verified_claims": [
+                {
+                    "entity": claim.get("entity"),
+                    "metric_name": claim.get("metric_name"),
+                    "value": claim.get("value"),
+                    "unit": claim.get("unit"),
+                    "reporting_period": claim.get("reporting_period"),
+                    "geography": claim.get("geography"),
+                    "source_url": claim.get("source_url"),
+                }
+                for claim in claims
+            ],
+            "graphs": [
+                {
+                    "title": graph.get("title"),
+                    "graph_type": graph.get("graph_type"),
+                    "units": graph.get("units"),
+                    "completeness": graph.get("completeness"),
+                }
+                for graph in graphs
+            ],
+            "sources": sources,
+            "pages_scraped": research.get("pages_scraped", 0),
+            "graph_generation_status": research.get(
+                "graph_generation_status"
+            ),
+            "status": research.get("status"),
+            "stages": research.get("stages") or {},
+        }
+
+    def _merge_research_contexts(
+        self,
+        prior: dict[str, Any] | None,
+        fresh: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Accumulate prior and fresh research context without duplicates."""
+        prior = prior if isinstance(prior, dict) else {}
+        fresh = fresh if isinstance(fresh, dict) else {}
+        if not prior:
+            return dict(fresh)
+        if not fresh:
+            return dict(prior)
+
+        def unique(items: list[Any], key: str) -> list[Any]:
+            seen: set[Any] = set()
+            out: list[Any] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                marker = (
+                    str(item.get(key) or "").strip().lower(),
+                    str(item.get("value") or ""),
+                    str(item.get("reporting_period") or ""),
+                )
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                out.append(item)
+            return out
+
+        merged = dict(prior)
+        merged["questions"] = list(
+            dict.fromkeys(
+                str(item)
+                for item in (prior.get("questions") or [])
+                + (fresh.get("questions") or [])
+            )
+        )
+        merged["search_queries"] = list(
+            dict.fromkeys(
+                str(item)
+                for item in (prior.get("search_queries") or [])
+                + (fresh.get("search_queries") or [])
+            )
+        )
+        merged["verified_claims"] = unique(
+            list(prior.get("verified_claims") or [])
+            + list(fresh.get("verified_claims") or []),
+            "metric_name",
+        )
+        merged["graphs"] = unique(
+            list(prior.get("graphs") or []) + list(fresh.get("graphs") or []),
+            "title",
+        )
+        merged["sources"] = unique(
+            list(prior.get("sources") or []) + list(fresh.get("sources") or []),
+            "url",
+        )
+        merged["pages_scraped"] = int(prior.get("pages_scraped") or 0) + int(
+            fresh.get("pages_scraped") or 0
+        )
+        for key in ("graph_generation_status", "status"):
+            if fresh.get(key) is not None:
+                merged[key] = fresh[key]
+        merged["stages"] = {
+            **(prior.get("stages") or {}),
+            **(fresh.get("stages") or {}),
+        }
+        return merged
+
+    def _sources_from_research_context(
+        self,
+        research_context: dict[str, Any] | None,
+    ) -> list[Source]:
+        if not isinstance(research_context, dict):
+            return []
+        out: list[Source] = []
+        seen: set[str] = set()
+        for item in research_context.get("sources") or []:
+            source = self._to_source(item, len(out))
+            if source is None or not source.url or source.url in seen:
+                continue
+            seen.add(source.url)
+            out.append(source)
+        for claim in research_context.get("verified_claims") or []:
+            if not isinstance(claim, dict):
+                continue
+            url = str(claim.get("source_url") or "").strip()
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            out.append(
+                Source(
+                    id=f"source-{len(out) + 1}",
+                    title=str(claim.get("metric_name") or url),
+                    url=url,
+                )
+            )
+        return out
+
     def _sanitize_charts(self, raw: Any) -> list[ChartData]:
         """Drop charts whose data is empty. Never fabricate values."""
         if not isinstance(raw, list):
@@ -4010,7 +4625,7 @@ class Orchestrator:
         _llm_sources: Any,
         research: dict[str, Any],
     ) -> list[Source]:
-        """Return source records that were actually returned by WebHunter."""
+        """Return source records that were actually returned by the research module."""
         out: list[Source] = []
         source_data = self._provider_source_data(research)
         for item in source_data.values():
@@ -4258,7 +4873,7 @@ class Orchestrator:
         return merged
 
     def _to_source(self, raw: Any, idx: int) -> Source | None:
-        """Map an LLMPing/WebHunter source into PARSER.md §2.10."""
+        """Map an LLMPing/research source into PARSER.md §2.10."""
         if isinstance(raw, str):
             if not raw.strip():
                 return None

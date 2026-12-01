@@ -32,6 +32,7 @@ def make_context(competitors=None):
         },
         "constraints": {"included": [], "excluded": []},
         "keywords": ["Fragrance"],
+        "research": {},
     }
 
 

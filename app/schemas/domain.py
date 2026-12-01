@@ -35,7 +35,7 @@ REPORT_TYPES = {
     "Market Landscape",
     "Go-to-Market",
 }
-CHART_KINDS = {"bar", "line", "area", "radar", "pie"}
+CHART_KINDS = {"bar", "line", "area", "radar", "pie", "scatter"}
 ENTITY_STATUSES = {"complete", "partial", "loading", "failed"}
 
 
@@ -181,6 +181,9 @@ class ChartPoint(BaseModel):
     label: str = ""
     value: float = 0.0
     color: str | None = None
+    # Optional x coordinate for scatter plots. Existing bar/line/pie
+    # consumers can ignore it.
+    x: float | None = None
 
 
 class ChartSeries(BaseModel):

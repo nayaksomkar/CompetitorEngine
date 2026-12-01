@@ -45,6 +45,10 @@ class Metadata(BaseModel):
     model_used: str = "llm-brain"
     confidence: float = 0.0  # 0-1 scale (differs from insight confidence 0-100)
     processing_time_ms: int = 0
+    # Internal research provenance (questions, pages, verified claims,
+    # graph data, limits, provider failures). Backward-compatible
+    # extension: older clients can ignore it.
+    research: dict[str, Any] = Field(default_factory=dict)
 
 
 # ── The `data` block (ORCHESTRATOR.md §6.1) ────────
@@ -129,6 +133,8 @@ class AnswerBlock(BaseModel):
     explanation: str | None = None  # explain intent
     evidence: list[EvidenceItem] = Field(default_factory=list)  # explain intent
     sources: list[Source] = Field(default_factory=list)
+    # Compact research provenance for follow-up reuse.
+    research: dict[str, Any] = Field(default_factory=dict)
 
 
 # ── Provenance / UI hints (PARSER.md §6) ───────────
@@ -200,3 +206,7 @@ class ChatResponse(BaseModel):
     mini_charts: list[ChartData] = Field(default_factory=list)
     metric_cards: list[MetricCard] = Field(default_factory=list)
     sources: list[Source] = Field(default_factory=list)
+    # Research provenance when this turn performed a fresh search.
+    research: dict[str, Any] = Field(default_factory=dict)
+    # Accumulated (prior + fresh) research context for follow-up reuse.
+    research_context: dict[str, Any] = Field(default_factory=dict)

@@ -166,6 +166,12 @@ class ContextUpdate(BaseModel):
     keywords: list[str] = Field(
         default_factory=list, description="5-10 compact keyword tags"
     )
+    # Compact research provenance (questions, verified metrics, graph
+    # summaries, source references). Never full page bodies or chart data.
+    research: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Compact research provenance for follow-up reuse",
+    )
 
 
 # ── Result counts (ORCHESTRATOR.md §6.1) ─────────────────

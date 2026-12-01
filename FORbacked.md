@@ -13,8 +13,8 @@
 |---|---|---|
 | `PARSER.md` | UI data inventory — per-field display rules, validation, defaults | **Authoritative for UI rendering/formatting** |
 | `ORCHESTRATOR.md` | Current API contract (`/api/v1/parser/execute`), response envelope, field→UI mapping, error handling | **Authoritative for API contract** |
-| `SERVICES.md` | Live WebHunter / LLMPing wire contracts and client seams | Supporting |
-| `DOCKER.md` | Ops/deployment, WebHunter API reference, env vars | Supporting |
+| `SERVICES.md` | Live LLMPing + research provider wire contracts and client seams | Supporting |
+| `DOCKER.md` | Ops/deployment, container topology, env vars | Supporting |
 | `README.md` | App overview + **legacy** backend wiring (`/api/v1/analyze`, old chart schema) | Legacy — predates the orchestrator (see Conflict C1) |
 
 `ORCHESTRATOR.md` references `PARSER.md` directly (§8.4 cites "PARSER.md §2.2") and documents the migration *from* the README's old endpoint (§14), which establishes `ORCHESTRATOR.md` + `PARSER.md` as the current contract and `README.md` as the legacy one.
@@ -57,7 +57,7 @@
 ### C7 — `charts` container shape — **Undetermined**
 - **PARSER.md §2.13**: `charts` is an **object** with 8 named slots (`marketShare`, `marketSharePie`, `growth`, `growthPie`, `pricing`, `pricingPie`, `featureAdoption`, `featureAdoptionPie`), each a `ChartData`.
 - **ORCHESTRATOR.md §6.1** and **README.md**: `charts` is an **array** `[...]` of chart objects.
-- **Resolution:** Undetermined. `PARSER.md`'s named slots are the only documented mapping of specific charts to UI locations (§10 derivation table); whether the wire format is a keyed object or ordered array is not settled.
+- **Resolution:** Undetermined. `PARSER.md`'s named slots are the only documented mapping of specific charts to UI locations (§10 derivation table); whether the wire format is a keyed object or ordered array is not settled. The actual code returns `charts` as `list[ChartData]` (array).
 
 ### C8 — `data` payload for `question` intents
 - **ORCHESTRATOR.md §5.2**: `"data": { /* existing analysis, unchanged for question intents */ }`.
@@ -163,7 +163,7 @@ PARSER.md §6 additionally defines (not present in ORCHESTRATOR.md's envelope): 
 | `complete` | All required fields present | Render normally |
 | `partial` | Some optional fields missing | Render with "—" for missing fields |
 | `failed` | Entity could not be generated | Skip entity, show in `missing_data` |
-| `loading` | Lookup in flight (long WebHunter run) | Show skeleton card |
+| `loading` | Lookup in flight (long research run) | Show skeleton card |
 
 For web-looked-up entities (`source: "web"`), `lookupConfidence` (0–100) is included; **the UI renders a subtle badge when `lookupConfidence < 60`** (ORCHESTRATOR.md §6.3).
 
@@ -408,7 +408,7 @@ Legacy README chart example (for reference, old schema): `{ "chart_type": "bar",
 | `snippet` | string (optional) | Body text | Direct | Optional |
 | `url` | string (optional) | External link icon | Presence → icon rendered | Optional — absent → no link icon |
 
-WebHunter search results (internal to backend, ORCHESTRATOR.md §5.1) have the same shape: `{title, url, snippet, publisher, date}` — up to 8 returned, top 5 kept by relevance, deduplicated by domain. These flow into `sources[]` and per-entity `sources[]`.
+Research search results (internal to backend, ORCHESTRATOR.md §5.1) have the same shape: `{title, url, snippet}` — up to 5 returned by the Jina Search lookup, kept by relevance, deduplicated by domain. These flow into `sources[]` and per-entity `sources[]`.
 
 Dynamic limits: 4–6 sources (static sample: 8). Retry policy: 0 retries — on failure, **omit sources** (§4.2).
 
@@ -466,6 +466,7 @@ These appear in the orchestrator's success response but have **no field-level UI
 | `metadata.model_used` | string | `"llm-brain"` | Not documented |
 | `metadata.confidence` | number (0–1 scale) | `0.85` | Not documented. **Note scale differs from `insights[].confidence` and `lookupConfidence` (0–100)** |
 | `metadata.processing_time_ms` | int | `4500` | Not documented |
+| `metadata.research` | object (compact provenance) | `{ "status": "completed", "stages": {...}, "questions": [], "numerical_claims": [], "graphs": [], "evidence": [], "limits": {...} }` | Additive research provenance. Bootstrap: `metadata.research`; question/compare/explain: `answer.research`. Full shape in ORCHESTRATOR.md §6.4. UI may ignore it — every research state is also derivable from `status`/`stages`. |
 
 ### 6.15 Context update (stored by UI in `sessionStorage`) — PARSER.md §7 / ORCHESTRATOR.md §8
 
@@ -477,8 +478,17 @@ Key: `'competitor_analysis_context'` (static frontend constant). Stored via `ses
   "entities": { "competitors": ["forest-essentials", "kama-ayurveda", "jo-malone-india", "fragante"], "focus": null },
   "result_meta": { "requested_count": 3, "retrieved_count": 4, "filters": [] },
   "constraints": { "included": ["Indian premium"], "excluded": [] },
-  "keywords": ["Fragrance", "Premium", "DTC"] }
+  "keywords": ["Fragrance", "Premium", "DTC"],
+  "research": { "questions": [], "search_queries": [], "verified_claims": [], "graphs": [], "sources": [], "pages_scraped": 0, "graph_generation_status": "not_requested", "status": "skipped", "stages": {} } }
 ```
+
+- `research`: compact research provenance added by the backend (additive — old
+  UIs can ignore it). Verified claims carry `{entity, metric_name, value, unit,
+  reporting_period, geography, source_url}`; graph entries are summaries
+  (title/type/units/completeness), never chart datasets. `status`/`stages`
+  distinguish research in progress, collection complete, verification complete,
+  graph generation complete, insufficient evidence and partial failure
+  (ORCHESTRATOR.md §6.4).
 
 - `entities.competitors`: **max 3 active** slugs; a 4th addition evicts the oldest `in_context` entity (lowest `last_referenced_at`) into `evicted_entities[]`; evicted profiles stay cached 24h (ORCHESTRATOR.md §8.4).
 - `entities.focus`: resolves pronouns "it" / "that one" (§8.3).
@@ -530,7 +540,7 @@ Values originating from the API/backend (summary — full per-field detail in §
 - Diagnostics: `missing_data[].{field, reason, severity}`, `evicted_entities[]`, `error`, `operations_performed[]`, `derived_data`, `ui_state.{active_tab, highlighted_entities}`.
 - Session context: `context_update` (stored in sessionStorage, echoed back).
 - Orchestrator-only fields listed in §6.14 (business_summary, market_info, metadata, etc.).
-- Internal pipeline values that never reach the UI directly: WebHunter query templates (`"{company} company profile {industry}"`, `"{company} pricing {industry}"`, `"{company} competitors market share"`), WebHunter request `{query, max_results: 8, max_pages: 5, timeout_ms: 30000}`, LLMPing extraction schema (`confidence` 0–100, `sourceCount`), env vars (`LLMPING_URL`, `WEBHUNTER_URL`, `LLMPING_TIMEOUT` 60s, `WEBHUNTER_TIMEOUT` 75s, `SERVICE_HOST`, `SERVICE_PORT`, `LOG_LEVEL`, `LLMPING_API_KEY` sent as `Authorization: Bearer ...`).
+- Internal pipeline values that never reach the UI directly: research query templates (`"{company} company profile {industry}"`, `"{company} pricing {industry}"`, `"{company} competitors market share"`), the bounded research plan (`≤3 questions`, `≤2 results/question`, `≤3 pages`), LLMPing extraction schema (`confidence` 0–100, `sourceCount`), env vars (`LLMPING_URL`, `JINA_API_KEY`, `FIRECRAWL_API_KEY`, `CRAWL4AI_API_KEY`, `LLMPING_TIMEOUT` 60s, `RESEARCH_*` limits/timeouts, `SERVICE_HOST`, `SERVICE_PORT`, `LOG_LEVEL`, `LLMPING_API_KEY` sent as `Authorization: Bearer ...`).
 
 ---
 
@@ -594,8 +604,8 @@ Every placeholder/dynamic value mentioned in the docs, with the 6 required point
 5. **`{price}` in "₹{price}" / "From ₹{price}"** — Provided by: `pricingTiers[].priceMonthly`, `products[].startingPrice`. Expected: number (or "Custom" for priceMonthly). Appears: PricingTable, ProductBreakdown. Formatted: static "₹" (and "From ") prefix. Unavailable: priceMonthly defaults to "Custom". Real backend value with static prefix.
 6. **`{rationale}`, `{owner}`, `{effort}`, `{impact}`, `{horizon}` in "Why:/Owner:/Effort:/Impact:/Horizon: {…}"** — Provided by: `actionPlan[]` fields. Appears: ActionPlanList items. Formatted: static prefixes. Unavailable: not documented. Real backend values.
 7. **`{impact}` in "Impact: {impact}" (insights)** — Provided by: `insights[].impact`. Appears: InsightCard badge. Formatted: static prefix + enum, color High=red/Medium=amber/Low=gray. Unavailable: default "Medium". Real backend value.
-8. **`{company}` / `{industry}` in WebHunter query templates** — Provided by: orchestrator (extracted from user `message` + `context_update.business.industry`). Expected: company/industry strings. Appears: backend search queries only — **never displayed in the UI**. Real backend-internal placeholders.
-9. **`{company_name}`, `{title_1}`, `{snippet_1}` in the LLMPing extraction prompt** — Provided by: orchestrator from WebHunter results. Backend-internal only; never displayed.
+8. **`{company}` / `{industry}` in research query templates** — Provided by: orchestrator (extracted from user `message` + `context_update.business.industry`). Expected: company/industry strings. Appears: backend search queries only — **never displayed in the UI**. Real backend-internal placeholders.
+9. **`{company_name}`, `{title_1}`, `{snippet_1}` in the LLMPing extraction prompt** — Provided by: orchestrator from research search results. Backend-internal only; never displayed.
 10. **`{name}` in "{EntityName} moved to history" toast** — Provided by: `evicted_entities[]`. Appears: eviction toast. Formatted: entity name + static suffix. Unavailable: toast only shown when eviction occurs. Real backend value.
 11. **`answer.competitors[].id` values like "fragante-s1" (source ids)** — Provided by: backend. Expected: string ids. Appears: internal keys; UI displays `title`/`publisher`/`date`, not ids. Static-ish backend identifiers.
 12. **`session_id`** — Provided by: **the UI itself** (UI-generated UUID, ORCHESTRATOR.md §4.2). Expected: stable session identifier. Appears: request payloads only. Static frontend-generated value (not backend).
@@ -687,20 +697,3 @@ Authoritative quick-reference. Fields marked *(legacy)* are from README.md's old
 | `answer.competitors[].lookupConfidence` | int 0–100 | Lookup confidence | Subtle badge when < 60 | Threshold compare | — |
 | `answer.comparedTo[]` | array | Comparison column(s) | Comparison table cells (N-column) | Mirrors competitors[] shape | Empty for non-compare |
 | `answer.question` / `explanation` / `evidence[]` / `sources[]` | mixed | Explain-intent payload | Explain modal / source list | §6.11 rules | null |
-| `missing_data[]` | array | Failure reports | Warning notifications | `filter(severity === 'warning')` | Empty → nothing shown |
-| `evicted_entities[]` | array | Evicted entity slugs | "{Name} moved to history" toast + undo | Name interpolation | Empty → no toast |
-| `result_counts` | object {requested, retrieved, valid, displayed} | Result counts | Result count indicators | None | — |
-| `entity_statuses.competitors[]` | array | Per-entity status | Status-driven rendering + badges | §5.2 rules | — |
-| `context_update` | object | Session context | Stored in `sessionStorage['competitor_analysis_context']`, echoed on follow-ups | `JSON.stringify` | Absent → keep prior context |
-| `ui_state.active_tab` / `highlighted_entities` | string / array | UI hints | Tab activation / entity highlighting | None | — |
-| `derived_data` | object | Provenance of generated charts/calcs | Not documented | — | — |
-| `operations_performed[]` | string[] | Ops audit | Not documented | — | — |
-| `data.metric_cards[]` | array (MetricCard n/d) | KPIs | KPI cards | — | — |
-| `data.metadata.*` | string/number | Generation metadata (`generated_at`, `model_used`, `confidence` 0–1, `processing_time_ms`) | Not documented | — | — |
-| `data.business_summary` / `executive_summary` / `positioning` / `market_info` / `gaps` / `opportunities` / `risks` / `comparisons` | strings/arrays/object | Orchestrator narrative fields | Not documented in PARSER.md | — | — |
-| *(legacy)* `chart_type` / `labels` / `datasets[]` | string / array | Old chart schema (README) | Replaced by `kind` / `series[].points` (C2) | Conceptual mapping only | *(legacy)* |
-| *(legacy)* `competitors` / `research_goals` request fields | array | Old request shape | Replaced by `parser_input.form_input` (C1) | — | *(legacy)* |
-
----
-
-*End of contract. Everything above is established solely from `README.md`, `ORCHESTRATOR.md`, `PARSER.md`, `DOCKER.md`, and `SERVICES.md`; items the docs do not settle are marked **Undetermined** or "not documented" rather than guessed.*

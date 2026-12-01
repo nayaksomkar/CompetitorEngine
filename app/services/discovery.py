@@ -2,12 +2,14 @@
 Service discovery — probe a list of candidate URLs and return the first
 healthy one.
 
-CompetitorEngine delegates research to WebHunter and reasoning to
-LLMPing. Historically both URLs had to be set as environment variables
-or the container refused to start. This module lets the orchestrator
-discover whichever sibling service is actually reachable, so a fresh
-container can boot without any service URLs configured and still find
-its siblings via `host.docker.internal`, Docker DNS, or `localhost`.
+CompetitorEngine delegates reasoning to LLMPing; research runs in-process
+(Jina / Firecrawl / Crawl4AI), so only the LLMPing URL needs discovery
+today. The legacy WebHunter candidate lists are kept for backward
+compatibility with older deployments that still set WEBHUNTER_URL.
+This module lets the orchestrator discover whichever sibling service is
+actually reachable, so a fresh container can boot without any service
+URLs configured and still find its siblings via `host.docker.internal`,
+Docker DNS, or `localhost`.
 """
 from __future__ import annotations
 
