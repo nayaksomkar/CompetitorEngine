@@ -1,149 +1,38 @@
 # Docker Setup — CompetitorEngine
 
-CompetitorEngine is a pure orchestrator. It does **not** perform web search or
-LLM analysis itself — it calls two sibling services:
+CompetitorEngine runs as one container. It calls model providers and web research providers directly over HTTPS; no separate model gateway or web-search container is required.
 
-| Service     | Image                | Host port | Container port | Purpose                          |
-|-------------|----------------------|-----------|----------------|----------------------------------|
-| llmping     | (LLMPing image)      | **8000**  | 8000           | LLM analysis endpoint            |
-| webhunter   | `webhunter`          | **8765**  | 8000           | Web search / entity harvesting   |
-| competitorengine | `competitorengine:latest` | **8001** | 8001    | Orchestrator (this repo)         |
-
-> The orchestrator resolves upstream URLs in this order:
->   1. Explicit `LLMPING_URL` / `WEBHUNTER_URL` env vars
->   2. Docker DNS service names (`llmping:8000`, `webhunter:8000`)
->   3. `host.docker.internal` fallbacks
->   4. `localhost` fallbacks
->
-> When an explicit URL is set, discovery probes are skipped entirely —
-> no local Docker addresses are tried. Set `REQUIRE_SERVICE_URLS=true`
-> to make the orchestrator fail fast if neither a URL nor a reachable
-> candidate is available.
-
-## Prerequisites
-
-- Docker Engine ≥ 24
-- The `llmping` and `webhunter` images already pulled / available locally
-- On Linux/macOS, `host.docker.internal` is used so the orchestrator container
-  can reach sibling services running on the host. Ensure Docker Desktop's
-  "Allow host networking" is on, **or** add `--add-host=host.docker.internal:host-gateway`
-  (Docker ≥ 20.10 on Linux).
-
-## 1. Start the dependency services
-
-```bash
-# LLMPing — port 8000
-docker run -d --name llmping -p 8000:8000 --restart unless-stopped \
-    <your-llmping-image>
-
-# WebHunter — port 8765 (mapped to its internal 8000)
-docker run -d --name webhunter -p 8765:8000 --restart unless-stopped \
-    webhunter
-```
-
-Verify both are reachable:
-
-```bash
-curl -sS -o /dev/null -w 'llmping  %{http_code}\n'   http://localhost:8000/
-curl -sS -o /dev/null -w 'webhunter %{http_code}\n'   http://localhost:8765/
-```
-
-## 2. Build the orchestrator image
+## Run
 
 ```bash
 docker build -t competitorengine:latest .
+docker run -d --name competitorengine -p 8001:8001 \
+  --env-file .env competitorengine:latest
 ```
 
-## 3. Start the orchestrator
+Create `.env` from `.env.example` and add the provider API keys you want to use. `LLM_PROVIDER_ORDER` controls the provider fallback order. At least one model key is required for analysis; research provider keys enable Jina, Firecrawl, and Crawl4AI fallbacks.
 
-The orchestrator needs the URLs of the two services above. From inside Docker,
-`localhost` refers to the container itself, so use `host.docker.internal`.
+Check the service:
 
 ```bash
-docker run -d --name competitorengine -p 8001:8001 --restart unless-stopped \
-    -e LLMPING_URL=http://host.docker.internal:8000 \
-    -e WEBHUNTER_URL=http://host.docker.internal:8765 \
-    competitorengine:latest
+curl -fsS http://localhost:8001/health
 ```
 
-Linux only — if `host.docker.internal` is not resolvable in your Docker setup,
-add the gateway mapping:
+## Configuration
 
-```bash
-docker run -d --name competitorengine -p 8001:8001 --restart unless-stopped \
-    --add-host=host.docker.internal:host-gateway \
-    -e LLMPING_URL=http://host.docker.internal:8000 \
-    -e WEBHUNTER_URL=http://host.docker.internal:8765 \
-    competitorengine:latest
-```
+| Variable | Purpose |
+|---|---|
+| `LLM_PROVIDER_ORDER` | Ordered list of model providers to try |
+| `LLM_TIMEOUT` | Per-provider request timeout in seconds |
+| `GROQ_API_KEY`, `MISTRAL_API_KEY`, `GEMINI_API_KEY`, `CEREBRAS_API_KEY`, `NVIDIA_API_KEY`, `OPENROUTER_API_KEY`, `VERCEL_API_KEY`, `REQUESTY_API_KEY` | Model provider credentials; configure one or more |
+| `LLM_MODEL_*` per-provider model ID overrides | Optional model ID overrides |
+| `JINA_API_KEY` | Jina Search and Reader credential |
+| `FIRECRAWL_API_KEY` | Firecrawl Search fallback credential |
+| `CRAWL4AI_API_KEY` | Crawl4AI page extraction fallback credential |
+| `RESEARCH_MAX_QUESTIONS` | Planner question cap (hard maximum 2) |
+| `RESEARCH_RESULTS_PER_QUESTION` | Search result cap per question (hard maximum 2) |
+| `RESEARCH_MAX_PAGES` | Page scrape cap (hard maximum 2) |
+| `RESEARCH_MAX_RETRIES` | Retry cap (hard maximum 1) |
+| `SERVICE_HOST` / `SERVICE_PORT` | Bind address and port (defaults `0.0.0.0` / `8001`) |
 
-## 4. Verify
-
-```bash
-# Container should report (healthy) within ~10s
-docker ps --filter name=competitorengine \
-    --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
-
-# Health endpoint
-curl -sS -o /dev/null -w 'health %{http_code}\n' http://localhost:8001/health
-```
-
-## 5. Stop / reset
-
-```bash
-# Stop the orchestrator only (keep dependencies running)
-docker stop competitorengine
-
-# Tear everything down
-docker rm -f competitorengine llmping webhunter
-```
-
-## Environment variables
-
-| Variable          | Required | Default | Notes                                    |
-|-------------------|----------|---------|------------------------------------------|
-| `LLMPING_URL`     | no       | —       | Full URL to LLMPing. When unset, auto-discovers via `host.docker.internal:8000` → `llmping:8000` → `localhost:8000`. Production: `https://llmping.onrender.com` |
-| `WEBHUNTER_URL`   | no       | —       | Full URL to WebHunter. When unset, auto-discovers via `host.docker.internal:8765` → `webhunter:8000` → `localhost:8765`. Production: `https://webhunter-1v83.onrender.com` |
-| `LLMPING_TIMEOUT` | no       | 60      | Seconds per LLMPing request.             |
-| `WEBHUNTER_TIMEOUT` | no     | 75      | httpx client-level default for WebHunter (per-request calls override it: research POSTs use 45s under a 90s batch budget, per-company lookups use 60s). |
-| `LLMPING_API_KEY` | no       | —       | Sent as `Authorization: Bearer ...`.      |
-| `REQUIRE_SERVICE_URLS` | no | `false` | Set `true` to fail fast if neither URL nor candidate answers. Default allows auto-discovery. |
-| `DISCOVERY_CANDIDATES_LLMPING` | no | — | CSV of extra LLMPing candidates prepended before defaults |
-| `DISCOVERY_CANDIDATES_WEBHUNTER` | no | — | CSV of extra WebHunter candidates prepended before defaults |
-| `SERVICE_HOST`    | no       | 0.0.0.0 | Bind address inside the container.       |
-| `SERVICE_PORT`    | no       | 8001    | Must match the published port.           |
-| `LOG_LEVEL`       | no       | INFO    | DEBUG / INFO / WARNING / ERROR.          |
-
-## Production (Render)
-
-The Dockerfile bakes the deployed upstream URLs directly into the image
-(`ENV LLMPING_URL` / `ENV WEBHUNTER_URL`), so the Render service talks to
-the deployed LLMPing/WebHunter without any dashboard configuration:
-
-```
-LLMPING_URL=https://llmping.onrender.com
-WEBHUNTER_URL=https://webhunter-1v83.onrender.com
-```
-
-With explicit URLs set, the orchestrator does **not** probe any local
-Docker addresses — it talks straight to the Render services. To override,
-set these env vars in the service dashboard (dashboard env vars take
-precedence over the Dockerfile defaults).
-
-## Troubleshooting
-
-**Container keeps restarting with `RuntimeError: LLMPING_URL is not set`**
-You set `REQUIRE_SERVICE_URLS=true` (or are running with a build that
-defaults it on) and no URL was reachable. Either set `LLMPING_URL` /
-`WEBHUNTER_URL` explicitly, or set `REQUIRE_SERVICE_URLS=false` to allow
-auto-discovery to fall back to `localhost` / Docker DNS candidates.
-
-**`curl http://localhost:8765/` returns 404**
-Expected — WebHunter may not expose a root route. Discovery treats any
-HTTP response as healthy. Confirm via `docker logs webhunter` and the actual
-API path (e.g. `/research/sync`).
-
-**Orchestrator can't reach `host.docker.internal` (Linux)**
-Use the `--add-host=host.docker.internal:host-gateway` flag shown above, or run
-all three containers on a shared user-defined bridge network and use service
-names instead of `host.docker.internal`.
+Keep API keys in the private `.env` file. The checked-in `.env.example` contains blank values only.

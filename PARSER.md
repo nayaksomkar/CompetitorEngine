@@ -150,10 +150,14 @@ The sample data (perfume/protein) demonstrates the UI structure — the parser m
   "description": "string",
   "opportunityScore": "number (0-100)",
   "difficultyScore": "number (0-100)",
-  "estimatedRevenue": "string",
+  "estimatedRevenue": "string (source-backed or explicitly labeled scenario estimate)",
   "affectedSegments": ["string"]
 }
 ```
+
+**Scoring and estimate rules:**
+- `opportunityScore` and `difficultyScore` are bounded 0–100 analysis assessments based on cited evidence; they are not source-reported statistics.
+- `estimatedRevenue` is included only when it is source-backed or clearly labeled as a scenario estimate with its assumptions explained in `description`.
 
 **UI Display Locations:**
 - `title` → Card title
@@ -371,12 +375,12 @@ This limit applies ONLY to dynamically generated company data when a user provid
 | Competitors | **3 max** | 4 (unchanged) |
 | Products | 2-3 | 4 (unchanged) |
 | PricingTiers | 6-9 | 10 (unchanged) |
-| MarketGaps | 2-3 | 4 (unchanged) |
+| MarketGaps | 2-4 when evidence supports them | 4 (unchanged) |
 | Insights | 3-4 | 4 (unchanged) |
 | Recommendations | 2 | 2 (unchanged) |
 | ActionPlan | 4-6 | 6 (unchanged) |
 | Reports | 2-3 | 3 (unchanged) |
-| Sources | 4-6 | 8 (unchanged) |
+| Sources | Up to 2 fetched pages with relevant numerical evidence | 8 (unchanged static sample) |
 
 ### 3.2 Why 3 Companies?
 
@@ -395,7 +399,7 @@ This limit applies ONLY to dynamically generated company data when a user provid
 |-------|------------|----------------|
 | `businessName` | Non-empty string | Return error: "Business name required" |
 | `competitors[].id` | Unique slug | Generate from name: `name.toLowerCase().replace(/\s+/g, '-')` |
-| `competitors[].marketShare` | Number 0-100 | Clamp to range, redistribute if sum ≠ 100 |
+| `competitors[].marketShare` | Number 0-100 | Clamp to range; preserve the source-reported value |
 | `competitors[].marketPosition` | Enum: Leader, Challenger, Niche, Emerging | Default: "Emerging" |
 | `competitors[].growthRate` | Number | Default: 0 |
 | `products[].features[].maturity` | Enum: GA, Beta, Roadmap, Deprecated | Default: "GA" |
@@ -588,7 +592,7 @@ Determine what data already exists vs. what must be retrieved.
 |-----------|-------------|
 | `extract` | Always — pull values from user text |
 | `infer` | Fill gaps from industry knowledge (marked with lower confidence) |
-| `calculate` | Derive metrics (market share totals must = 100%) |
+| `calculate` | Derive metrics from validated values; preserve source-reported market shares without rescaling |
 | `normalize` | Standardize formats, casing, units |
 | `categorize` | Assign positions, maturity levels, priorities |
 | `generate` | Create charts, action plans, reports from extracted data |
@@ -624,7 +628,7 @@ Append valid entities until stop condition:
 
 | Field | Normalization |
 |-------|---------------|
-| `marketShare` | Number 0-100, sum to 100 across competitors |
+| `marketShare` | Number 0-100, source-reported; missing values remain null |
 | `growthRate` | Number (percentage) |
 | `adoption` | Number 0-100 |
 | `confidence` | Number 0-100 |
@@ -643,19 +647,21 @@ Append valid entities until stop condition:
 
 Generate charts from actual competitor data:
 - `marketShare` → Bar chart from `competitors[].marketShare`
-- `marketSharePie` → Pie chart from same data
+- `marketSharePie` → Pie chart only when validated categories account for approximately 100% of the market
 - `growth` → Bar chart from `competitors[].growthRate`
-- `growthPie` → Pie chart from same data
+- `growthShareRelative` → Pie chart of normalized relative growth contributions when all compared rates are non-negative
 - `pricing` → Bar chart from `pricingTiers[].priceMonthly`
-- `pricingPie` → Pie chart from same data
+- `pricingShareRelative` → Pie chart of relative listed prices, explicitly labeled as relative
+- `average50mlEdpPrice` → Like-for-like price chart from named 50 ml EDP products
 - `featureAdoption` → Bar chart from `products[].features[].adoption`
 - `featureAdoptionPie` → Pie chart from same data
+- `featureAdoptionByCompetitor` → Line chart when at least two competitors have published feature-adoption values
 
 ### Step 11: Validation Checklist
 
 - [ ] `businessName` present and non-empty
 - [ ] `competitors` array has 1-3 items with unique IDs
-- [ ] `marketShare` values sum to 100 (±1 rounding tolerance)
+- [ ] `marketShare` values stay equal to validated source values
 - [ ] All `id` fields are unique within their type
 - [ ] Chart `series` arrays have consistent point counts
 - [ ] All enum fields use valid values
@@ -699,7 +705,7 @@ Update browser instance context (see Section 7).
   },
   "derived_data": {
     "charts_generated": ["marketShare", "growth", "pricing", "featureAdoption"],
-    "calculations_performed": ["marketShare_normalization"]
+    "calculations_performed": ["validated_metric_derivation"]
   },
   "ui_state": {
     "active_tab": "chat|overview|competitors|products|pricing|market-gaps|insights|reports|sources",
@@ -771,7 +777,7 @@ const CONTEXT_KEY = 'competitor_analysis_context';
       { "title": "string", "graph_type": "line", "units": "string", "completeness": "complete|partial" }
     ],
     "sources": [ { "title": "string", "url": "string" } ],
-    "pages_scraped": 3,
+    "pages_scraped": 2,
     "graph_generation_status": "completed|insufficient_evidence|no_numerical_evidence|not_requested",
     "status": "completed|partial|failed|skipped",
     "stages": { "planning": "completed", "search": "completed", "scraping": "completed", "verification": "completed", "graph_generation": "completed" }
@@ -980,16 +986,16 @@ The perfume/protein samples are schema references only. The parser must handle:
   },
   "constraints": ["sustainable", "European market", "millennial target"],
   "missing_information": ["brand name", "pricing tier", "specific features"],
-  "requested_count": 3
+  "requested_count": 8
 }
 ```
 
 ### Operations Performed:
 1. Extract: Allbirds, Veja, Europe, sustainable, sneakers, millennials
 2. Infer: pricing likely "Premium" (sustainable), model "DTC"
-3. Generate 3 competitors (Allbirds, Veja + 1 inferred)
-4. Calculate: market shares distributed among 3 competitors
-5. Generate: products, pricing, gaps, insights, charts from actual data
+3. Plan up to 2 focused research questions; fetch at most 2 unique pages and keep only pages containing relevant numerical evidence. A focused numeric search retry does not increase the page cap.
+4. Calculate derived metrics only from validated values; preserve reported market shares
+5. Generate: products, pricing, gaps, insights, and charts from validated data and evidence
 6. Normalize: all enum values, IDs, chart structures
 
 ### Context Stored:

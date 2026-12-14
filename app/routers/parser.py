@@ -3,8 +3,8 @@ import structlog
 
 from app.orchestrator import Orchestrator
 from app.schemas.output import AnalysisResult, ParserExecuteRequest, ParserOutput
-from app.services.llmping_client import LLMPingError
-from app.services.webhunter_client import WebHunterError
+from app.services.langgraph_client import LLMError
+from app.services.research import ResearchError
 
 logger = structlog.get_logger(__name__)
 
@@ -30,7 +30,7 @@ async def parser_execute(request: ParserExecuteRequest) -> ParserOutput:
     try:
         orchestrator = Orchestrator()
         return await orchestrator.execute(request.parser_input)
-    except (LLMPingError, WebHunterError) as e:
+    except (LLMError, ResearchError) as e:
         log.error("parser_execute_upstream_error", error=str(e))
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

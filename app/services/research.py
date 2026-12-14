@@ -1,8 +1,8 @@
 """
 Lightweight multi-provider web research module.
 
-This module replaces the external WebHunter microservice with direct
-provider integrations:
+This module calls external research provider APIs directly.
+Provider integrations:
 
   * Jina AI       — Search (``s.jina.ai``) + Reader (``r.jina.ai``)
   * Firecrawl     — Search (``api.firecrawl.dev/v2/search``)
@@ -14,15 +14,15 @@ background worker.
 
 Pipeline (bounded, one request at a time):
 
-  1. LLMPing plans at most three measurable research questions.
+  1. LangGraph plans up to eight dashboard-focused research questions.
   2. Each question is searched with Jina Search. Firecrawl Search is
      used only when Jina fails or returns too few usable results.
-  3. At most three unique pages (one per domain where possible) are
+  3. Up to eight unique pages (one per domain where possible) are
      selected by source quality, then scraped with Jina Reader.
      Crawl4AI is used only as a fallback for a page Reader could not
      extract.
-  4. LLMPing verifies numerical claims against the scraped Markdown.
-  5. LLMPing turns *verified* claims into graph-ready data, which is
+  4. LangGraph verifies numerical claims against the scraped Markdown.
+  5. LangGraph turns *verified* claims into graph-ready data, which is
      validated against a strict schema before being returned.
 
 Provider failures never crash the analysis: the module returns a
@@ -45,7 +45,11 @@ import httpx
 import structlog
 
 from app.config import settings
-from app.services.llmping_client import LLMPingClient, _parse_json_reply
+from app.services.langgraph_client import (
+    LangGraphClient,
+    _parse_json_reply,
+    get_default_model_client,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -53,9 +57,9 @@ logger = structlog.get_logger(__name__)
 # ── Hard backend limits ─────────────────────────────────────────
 # The environment may lower these but must not raise them: UI values
 # can never bypass the backend-enforced free-tier budget.
-HARD_MAX_QUESTIONS = 3
+HARD_MAX_QUESTIONS = 2
 HARD_MAX_RESULTS = 2
-HARD_MAX_PAGES = 3
+HARD_MAX_PAGES = 2
 HARD_MAX_RETRIES = 1
 
 # Max bytes read from a single provider response. Provider SDKs are
@@ -63,8 +67,35 @@ HARD_MAX_RETRIES = 1
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_MARKDOWN_CHARS = 60_000
 MAX_LLM_SOURCE_CHARS = 8_000
-MAX_CLAIMS = 20
+MAX_CLAIMS = 40
 MAX_GRAPHS = 5
+
+# Financial-relevance matching for the verifier's source window.
+_FINANCIAL_KEYWORD_RE = re.compile(
+    r"(revenue|net sales|sales|income|profit|margin|growth|market size|market share|"
+    r"earnings|ebitda|operating|fiscal|quarter|full[- ]year|announced|"
+    r"employees|customers|units sold|guidance|outlook|subscription|"
+    r"arr|mrr|valuation|funding|raised|price|pricing|cost|rating|reviews?|"
+    r"stores|users|orders|units|cagr)",
+    re.IGNORECASE,
+)
+_NUMERIC_VALUE_RE = re.compile(
+    r"(?:[$€£¥₹]\s?[\d.,]+|\b\d+(?:[.,]\d+)?\s?(?:%|percent|"
+    r"million|billion|crore|lakh|ml|kg|grams?|units?|stores?|reviews?)?\b)",
+    re.IGNORECASE,
+)
+_MONEY_RE = re.compile(
+    r"([$€£¥₹]\s?[\d.,]+|\b\d[\d.,]*\s?%|\b\d[\d.,]{2,}\b)"
+)
+_NUMERIC_CONTEXT_RE = re.compile(
+    r"\b(revenue|sales|income|profit|margin|growth|cagr|market size|market share|"
+    r"price|pricing|cost|rating|reviews?|customers|users|units|stores|employees|"
+    r"headcount|funding|valuation|arr|mrr|million|billion|crore|lakh|"
+    r"percent|quarter|fiscal year|stars?)\b|"
+    r"(?<=\d)(?:ml|millilit(?:er|re)s?|kg|grams?|g|units?)\b|"
+    r"[$€£¥₹%]",
+    re.IGNORECASE,
+)
 
 MIN_CONTENT_CHARS = 160
 MIN_CONTENT_WORDS = 25
@@ -75,7 +106,7 @@ JINA_READER_URL = "https://r.jina.ai/"
 FIRECRAWL_SEARCH_URL = "https://api.firecrawl.dev/v2/search"
 CRAWL4AI_SCRAPE_URL = "https://api.crawl4ai.com/tools/scrape"
 
-# Backward-compatible export used by the orchestrator lookup budget.
+# Search request timeout used by the orchestrator's bounded lookup budget.
 LOOKUP_HTTP_TIMEOUT_S = 60
 
 
@@ -185,6 +216,7 @@ class ScrapedPage:
     verification_status: str = "unverified"  # verified | unverified | duplicate | failed
     excerpts: list[str] = field(default_factory=list)
     source_type: str = "other"
+    research_question: str = ""
 
 
 @dataclass
@@ -911,22 +943,30 @@ def _relevance_score(text: str, question: ResearchQuestion) -> float:
     return round(len(matched) / max(1, min(len(needles), 8)), 3)
 
 
+def _has_numerical_data(text: str) -> bool:
+    """Require a numeric value and a metric/unit context, not a bare year."""
+    return bool(
+        _NUMERIC_VALUE_RE.search(text or "")
+        and _NUMERIC_CONTEXT_RE.search(text or "")
+    )
+
+
 def _extract_excerpts(markdown: str, question: ResearchQuestion, limit: int = 5) -> list[str]:
     needles = set(_tokens(" ".join(question.metrics + question.target_entities)))
     candidates: list[tuple[float, str]] = []
     for raw in re.split(r"(?<=[.!?])\s+|\n+", markdown):
         sentence = re.sub(r"\s+", " ", raw).strip(" -*#\t")
-        if not (40 <= len(sentence) <= 500):
+        if not (20 <= len(sentence) <= 500):
             continue
         lower = sentence.lower()
         score = 0.0
-        if re.search(r"\d", sentence):
-            score += 2.0
-        if re.search(r"[$€£¥₹%]|\b(usd|eur|gbp|inr|million|billion|percent)\b", lower):
+        if _has_numerical_data(sentence):
+            score += 3.0
+        if re.search(r"[$€£¥₹%]|\b(usd|eur|gbp|inr|million|billion|percent|cagr)\b", lower):
             score += 1.0
         if needles and any(needle in lower for needle in needles):
             score += 2.0
-        if score > 0:
+        if score > 0 and _has_numerical_data(sentence):
             candidates.append((score, sentence))
     candidates.sort(key=lambda item: item[0], reverse=True)
     excerpts: list[str] = []
@@ -969,7 +1009,9 @@ def _prepare_page(
         f"{page.title}\n{search_result.title}\n{search_result.snippet}\n{cleaned}",
         question,
     )
-    status = "verified" if relevance > 0 else "unverified"
+    excerpts = _extract_excerpts(cleaned, question)
+    numerical = bool(excerpts)
+    status = "verified" if relevance > 0 and numerical else "unverified"
     return replace(
         page,
         markdown=cleaned,
@@ -980,7 +1022,12 @@ def _prepare_page(
         content_hash=_content_hash(cleaned),
         relevance_score=relevance,
         verification_status=status,
-        excerpts=_extract_excerpts(cleaned, question),
+        excerpts=excerpts,
+        error=(
+            page.error
+            if numerical or page.error
+            else "no relevant numerical evidence found on page"
+        ),
         source_type=_source_type(search_result.url, page.title),
     )
 
@@ -1074,9 +1121,63 @@ def _claim_value_is_supported(claim: NumericalClaim, pages: dict[str, ScrapedPag
     return True
 
 
+def _claim_matches_question(
+    claim: NumericalClaim,
+    question: ResearchQuestion,
+) -> bool:
+    """Keep only metrics for the named entity and metric being researched."""
+    entity = re.sub(r"[^a-z0-9]+", " ", claim.entity.casefold()).strip()
+    compact_entity = entity.replace(" ", "")
+    targets = [
+        re.sub(r"[^a-z0-9]+", " ", target.casefold()).strip()
+        for target in question.target_entities
+    ]
+    targets = [target for target in targets if target]
+    if targets:
+        exact_entity_match = any(
+            target in entity
+            or entity in target
+            or target.replace(" ", "") in compact_entity
+            or compact_entity in target.replace(" ", "")
+            for target in targets
+        )
+        generic = {
+            "the", "and", "of", "in", "at", "for", "inc", "ltd",
+            "limited", "company", "brand", "india", "indian", "market",
+            "industry", "segment", "category", "premium", "fragrance",
+            "beauty", "perfume", "cosmetics",
+        }
+        entity_words = set(entity.split()) - generic
+        target_words = {
+            word
+            for target in targets
+            for word in target.split()
+            if word not in generic
+        }
+        if not exact_entity_match and not (entity_words & target_words):
+            return False
+
+    metric_words = set(re.findall(r"[a-z0-9]+", claim.metric_name.casefold()))
+    expected_words = {
+        word
+        for metric in question.metrics
+        for word in re.findall(r"[a-z0-9]+", metric.casefold())
+    }
+    generic_metric_words = {
+        "the", "and", "of", "in", "at", "for", "number", "total",
+        "reported", "value", "data", "annual", "market", "count",
+    }
+    metric_words -= generic_metric_words
+    expected_words -= generic_metric_words
+    if expected_words and not (metric_words & expected_words):
+        return False
+    return True
+
+
 def _validate_claims(
     raw_claims: Any,
     pages: list[ScrapedPage],
+    questions: list[ResearchQuestion] | None = None,
 ) -> list[NumericalClaim]:
     if not isinstance(raw_claims, list):
         return []
@@ -1123,6 +1224,18 @@ def _validate_claims(
             continue
         if not _claim_value_is_supported(claim, pages_by_url):
             continue
+        if questions:
+            source_page = pages_by_url.get(normalize_url(claim.source_url))
+            scoped_questions = [
+                question for question in questions
+                if not source_page or not source_page.research_question
+                or question.question == source_page.research_question
+            ]
+            if scoped_questions and not any(
+                _claim_matches_question(claim, question)
+                for question in scoped_questions
+            ):
+                continue
         claim.verification_status = "verified"
         key = (
             claim.entity.lower(),
@@ -1182,8 +1295,27 @@ Rules:
   set "research_needed" to false and return an empty questions list.
 - Never repeat a question or search query listed under "Already researched".
 - Maximum {max_questions} questions. Prefer fewer, well-scoped questions.
-- Prioritise numerical metrics: revenue, market share, pricing, headcount,
-  growth rate, funding, valuation, units sold.
+- For a full competitive dashboard, cover these evidence areas when
+  applicable: (1) market size, growth, geography and period; (2) named
+  competitors' positioning and market-share evidence; (3) official product
+  catalogs and current prices; (4) product features and adoption only where
+  published; (5) customer needs, reviews and underserved segments; and
+  (6) competitor strengths, weaknesses and strategic moves. Use official
+  brand sources for products/prices and independent sources for market-wide
+  metrics. Spread questions across the requested entities and evidence
+  areas instead of spending every question on general market descriptions.
+- A missing metric is acceptable. Never invent a value to fill a dashboard
+  card or chart.
+- For a full overview with several named competitors, normally use six to
+  eight questions: include at least one targeted official product/pricing
+  query for each competitor where possible, and reserve questions for
+  market-level and customer evidence.
+- Every question must target at least one numerical metric and name the
+  unit or counting basis and reporting period. Prefer reported revenue,
+  market size/share, growth/CAGR, prices, ratings/review counts, headcount,
+  funding, valuation, store counts or units sold. Avoid qualitative-only
+  questions; customer needs should be framed as measurable ratings, review
+  counts, survey results or percentages.
 - Each question must include a concrete web search query.
 - Identify the user's intent, companies, industry, market, geography and
   relevant time period from the context.
@@ -1219,7 +1351,7 @@ def _compact_for_prompt(value: Any, limit: int = 3000) -> str:
 
 
 async def plan_research(
-    llmping: LLMPingClient,
+    model_client: LangGraphClient,
     business_context: dict[str, Any],
     user_message: str,
     session_id: str,
@@ -1228,7 +1360,7 @@ async def plan_research(
     existing_context: dict[str, Any] | None = None,
     prior_research: dict[str, Any] | None = None,
 ) -> PlannerOutcome:
-    """Ask LLMPing for structured, measurable research questions.
+    """Ask LangGraph for structured, measurable research questions.
 
     The planner sees both the session context and the evidence already
     collected so it can avoid repeating completed research. A planner
@@ -1246,7 +1378,7 @@ async def plan_research(
         user_message=(user_message or "")[:1000],
     )
     try:
-        reply = await llmping.chat(
+        reply = await model_client.chat(
             {
                 "task": "research_plan",
                 "prompt": prompt,
@@ -1362,8 +1494,45 @@ Rules:
 """
 
 
+def _financial_window(markdown: str, limit: int = MAX_LLM_SOURCE_CHARS) -> str:
+    """Bounded, relevance-focused slice of a page for the verifier.
+
+    Long filings (10-Ks, annual reports) bury financial data far past
+    the first characters, so a plain head slice often shows the LLM
+    only a cover page. Keep a short header for entity/period context,
+    then the lines that pair financial terms with numbers — in
+    document order, with one line of surrounding context — up to the
+    same hard char budget. The cap never grows.
+    """
+    markdown = markdown or ""
+    if len(markdown) <= limit:
+        return markdown
+    lines = markdown.splitlines()
+    header = "\n".join(lines[:20])[:800]
+    out: list[str] = []
+    used: set[int] = set()
+    total = len(header) + 2
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not (_MONEY_RE.search(line) and _FINANCIAL_KEYWORD_RE.search(line)):
+            continue
+        context = "\n".join(lines[max(0, i - 1): i + 2])
+        if total + len(context) + 1 > limit:
+            break
+        if any(abs(i - u) <= 1 for u in used):
+            continue
+        used.add(i)
+        out.append(context)
+        total += len(context) + 1
+    if not out:
+        return markdown[:limit]
+    return header + "\n" + "\n".join(out)
+
+
 async def verify_numerical_evidence(
-    llmping: LLMPingClient,
+    model_client: LangGraphClient,
     scraped_pages: list[ScrapedPage],
     questions: list[ResearchQuestion],
     session_id: str,
@@ -1374,7 +1543,7 @@ async def verify_numerical_evidence(
         if page.success and page.markdown:
             source_blocks.append(
                 f"SOURCE: {page.title} ({page.url})\n"
-                f"{page.markdown[:MAX_LLM_SOURCE_CHARS]}\n---"
+                f"{_financial_window(page.markdown, MAX_LLM_SOURCE_CHARS)}\n---"
             )
     if not source_blocks:
         return []
@@ -1391,7 +1560,7 @@ async def verify_numerical_evidence(
     )
 
     try:
-        reply = await llmping.chat(
+        reply = await model_client.chat(
             {
                 "task": "verify_numerical_evidence",
                 "prompt": prompt,
@@ -1406,7 +1575,7 @@ async def verify_numerical_evidence(
     raw_claims = data.get("claims")
     if raw_claims is None:
         raw_claims = data.get("numerical_claims")
-    claims = _validate_claims(raw_claims, scraped_pages)
+    claims = _validate_claims(raw_claims, scraped_pages, questions)
     logger.info("numerical_claims_verified", accepted=len(claims))
     return claims
 
@@ -1466,12 +1635,12 @@ Rules:
 
 
 async def generate_graph_data(
-    llmping: LLMPingClient,
+    model_client: LangGraphClient,
     claims: list[NumericalClaim],
     user_context: str,
     session_id: str,
 ) -> list[GraphData]:
-    """Ask LLMPing for graph-ready data, then validate it strictly."""
+    """Ask LangGraph for graph-ready data, then validate it strictly."""
     if not claims:
         return []
 
@@ -1490,7 +1659,7 @@ async def generate_graph_data(
         user_context=(user_context or "")[:1500],
     )
     try:
-        reply = await llmping.chat(
+        reply = await model_client.chat(
             {
                 "task": "generate_graph_data",
                 "prompt": prompt,
@@ -1842,7 +2011,7 @@ def _build_evidence(
 def build_analysis_brief(
     research_metadata: dict[str, Any] | None,
     *,
-    max_claims: int = 20,
+    max_claims: int = 40,
     max_graphs: int = 5,
     max_evidence: int = 3,
 ) -> dict[str, Any]:
@@ -1941,15 +2110,14 @@ def build_analysis_brief(
 class ResearchClient:
     """Single research interface used by the orchestrator.
 
-    The public ``research`` / ``search_company`` methods preserve the
-    old WebHunter surface. Providers are injected for testability.
+    The public ``research`` / ``search_company`` methods call external
+    research provider APIs. Providers are injected for testability.
     """
 
     def __init__(
         self,
-        base_url: str | None = None,
         *,
-        llmping: LLMPingClient | None = None,
+        model_client: LangGraphClient | None = None,
         jina: JinaProvider | None = None,
         firecrawl: FirecrawlProvider | None = None,
         crawl4ai: Crawl4AIProvider | None = None,
@@ -1957,20 +2125,12 @@ class ResearchClient:
         self.jina = jina or JinaProvider()
         self.firecrawl = firecrawl or FirecrawlProvider()
         self.crawl4ai = crawl4ai or Crawl4AIProvider()
-        self.llmping = llmping or LLMPingClient()
-        # Kept because old callers/tests read ``base_url``.
-        self.base_url = base_url or "internal (research module)"
-
-    async def resolve(self) -> str:
-        """Backward compatibility with the old lazy service discovery."""
-        return self.base_url
-
+        self.model_client = model_client or get_default_model_client()
     async def close(self) -> None:
         await asyncio.gather(
             self.jina.close(),
             self.firecrawl.close(),
             self.crawl4ai.close(),
-            self.llmping.close(),
         )
 
     # ── Search ──────────────────────────────────────────────
@@ -2054,6 +2214,12 @@ class ResearchClient:
         max_pages: int,
     ) -> list[SearchResult]:
         """Pick the most relevant, independent pages before scraping."""
+        # Search results without a numeric metric signal are not eligible for
+        # page reads. The caller performs one numeric-focused search retry.
+        results = [
+            result for result in results
+            if _has_numerical_data(f"{result.title} {result.snippet}")
+        ]
         if not results:
             return []
         question_by_text = {question.question: question for question in questions}
@@ -2061,29 +2227,77 @@ class ResearchClient:
         scored: list[tuple[float, int, SearchResult]] = []
         for index, result in enumerate(results):
             question = question_by_text.get(result.question) or default_question
-            relevance = 0.0
-            if question is not None:
-                relevance = _relevance_score(
-                    f"{result.title} {result.snippet} {result.url}", question
-                )
+            if question is None:
+                continue
+            relevance = _relevance_score(
+                f"{result.title} {result.snippet} {result.url}", question
+            )
+            if relevance <= 0:
+                continue
             score = self._source_quality(result) + (relevance * 50.0)
             scored.append((score, -index, result))
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
         selected: list[SearchResult] = []
         chosen_domains: set[str] = set()
-        # One result per domain: independent sources only. If fewer
-        # independent domains are available, return fewer pages rather
-        # than scraping the same publisher twice.
+
+        def add_best_for(question: ResearchQuestion) -> None:
+            for _, _, result in scored:
+                if result.question != question.question:
+                    continue
+                domain = (urlparse(result.url).hostname or "").lower()
+                if domain in chosen_domains:
+                    continue
+                selected.append(result)
+                chosen_domains.add(domain)
+                return
+
+        # Cover distinct planned research areas before spending the page
+        # budget on a second result for one topic. Keep sources independent.
+        for question in questions:
+            if len(selected) >= max_pages:
+                break
+            add_best_for(question)
+
+        # Fill any remaining slots with the best independent sources.
         for _, _, result in scored:
+            if len(selected) >= max_pages:
+                break
             domain = (urlparse(result.url).hostname or "").lower()
             if domain in chosen_domains:
                 continue
             selected.append(result)
             chosen_domains.add(domain)
-            if len(selected) >= max_pages:
-                break
         return selected
+
+    @staticmethod
+    def _numerical_search_query(question: ResearchQuestion) -> str:
+        metrics = " ".join(question.metrics[:3])
+        metric_text = metrics.casefold()
+        if any(term in metric_text for term in ("price", "pricing", "cost")):
+            numeric_terms = "official retail price currency product size figures"
+        elif any(term in metric_text for term in ("market", "share", "growth", "cagr")):
+            numeric_terms = "reported market size share growth CAGR percentage"
+        elif any(term in metric_text for term in ("rating", "review", "sentiment")):
+            numeric_terms = "average rating star score review count percentage"
+        else:
+            numeric_terms = "reported numerical figures values units"
+        qualifiers = " ".join(
+            item for item in (
+                " ".join(question.expected_units),
+                question.geographic_scope,
+                question.time_period,
+            ) if item and item.casefold() not in {"recent", "global"}
+        )
+        parts = [
+            question.search_query,
+            numeric_terms,
+            metrics,
+            qualifiers,
+        ]
+        return " ".join(dict.fromkeys(
+            token for token in " ".join(filter(None, parts)).split()
+        ))[:350]
 
     # ── Scraping ─────────────────────────────────────────────
 
@@ -2107,7 +2321,10 @@ class ResearchClient:
 
             page = await self.jina.read(result.url)
             attempts += 1
-            page = _prepare_page(page, result, question)
+            page = replace(
+                _prepare_page(page, result, question),
+                research_question=question.question,
+            )
             if page.verification_status != "verified":
                 failures.append(
                     {
@@ -2118,12 +2335,16 @@ class ResearchClient:
                     }
                 )
                 if (
-                    limits.max_retries > 0
+                    page.error != "no relevant numerical evidence found on page"
+                    and limits.max_retries > 0
                     and attempts < max_attempts
                 ):
                     fallback = await self.crawl4ai.scrape(result.url)
                     attempts += 1
-                    fallback = _prepare_page(fallback, result, question)
+                    fallback = replace(
+                        _prepare_page(fallback, result, question),
+                        research_question=question.question,
+                    )
                     if fallback.verification_status == "verified" or (
                         page.verification_status != "verified"
                         and fallback.relevance_score >= page.relevance_score
@@ -2241,8 +2462,8 @@ class ResearchClient:
     ) -> dict[str, Any]:
         """Run the bounded research pipeline.
 
-        Returns the WebHunter-compatible result shape plus
-        ``_research_metadata`` for the response envelope.
+        Returns research results plus ``_research_metadata`` for the
+        response envelope.
 
         ``existing_context`` is the session's current analysis/context
         and ``prior_research`` is compact evidence from earlier turns.
@@ -2273,10 +2494,10 @@ class ResearchClient:
         if not user_message:
             user_message = " ".join(str(item) for item in research_types).replace("_", " ")
 
-        # 1. Plan up to three measurable questions using both the
+        # 1. Plan up to eight measurable questions using both the
         #    request context and evidence from earlier turns.
         planner = await plan_research(
-            self.llmping,
+            self.model_client,
             business_context,
             user_message,
             session_id,
@@ -2307,51 +2528,110 @@ class ResearchClient:
         if not questions:
             business_name = business_context["business_name"] or "the company"
             industry = business_context["industry"] or "the industry"
-            questions = [
-                ResearchQuestion(
+            fallback_metrics = {
+                "competitor_research": "market share revenue growth percentage",
+                "product_research": "official product price INR product size ml",
+                "pricing_research": "official retail price INR product size ml",
+                "customer_needs": "average rating review count survey percentage",
+                "customer_reviews": "average rating review count percentage",
+                "market_research": "market size revenue growth CAGR percentage",
+                "source_verification": "reported revenue market size price percentage",
+                "swot_research": "revenue growth store count customers",
+            }
+            questions = []
+            for topic in research_types[: limits.max_questions]:
+                metric = fallback_metrics.get(
+                    str(topic), "reported numerical metric value and period"
+                )
+                questions.append(ResearchQuestion(
                     question=(
-                        f"How does {business_name} compare on "
-                        f"{str(topic).replace('_', ' ')} in {industry}?"
+                        f"What reported numerical {metric} are available for "
+                        f"{business_name} and its competitors in {industry}?"
                     ),
                     search_query=(
                         f"{business_name} {str(topic).replace('_', ' ')} "
-                        f"{industry}"
+                        f"{industry} {metric} figures"
                     ).strip(),
                     target_entities=[business_name]
                     + [str(item) for item in business_context["competitors"][:3]],
-                    metrics=[str(topic).replace("_", " ")],
-                    expected_units=["various"],
+                    metrics=metric.split(),
+                    expected_units=["number", "percent", "currency or count"],
                     geographic_scope=business_context["geography"] or "global",
                     time_period="recent",
-                    intended_comparison="competitive landscape",
-                )
-                for topic in research_types[: limits.max_questions]
-            ]
+                    intended_comparison="reported numerical comparison",
+                ))
             planner_mode = "fallback"
             research_needed = bool(questions)
 
         # 2. Search (dedupe repeated queries).
         all_results: list[SearchResult] = []
         provider_failures: list[dict[str, Any]] = []
+        numeric_search_log: list[dict[str, Any]] = []
+        performed_queries: list[str] = []
         searches_performed = 0
         seen_queries: set[str] = set()
         for question in questions[: limits.max_questions]:
-            query_key = question.search_query.strip().lower()
-            if not query_key or query_key in seen_queries:
-                continue
-            seen_queries.add(query_key)
-            results, failures = await self._search_with_fallback(
-                question.search_query,
-                max_results=limits.results_per_question,
-                question=question,
+            numeric_results: list[SearchResult] = []
+            question_queries: list[str] = []
+            rejected_non_numeric = 0
+            primary_query = self._numerical_search_query(question)
+            retry_query = (
+                f"{primary_query} official annual report published statistics"
+                if limits.max_retries > 0 else ""
             )
-            searches_performed += 1
-            provider_failures.extend(failures)
-            all_results.extend(results)
+            queries = [primary_query]
+            if retry_query:
+                queries.append(retry_query[:400])
+            for query in dict.fromkeys(q.strip() for q in queries if q.strip()):
+                query_key = query.casefold()
+                if query_key in seen_queries:
+                    continue
+                if len(numeric_results) >= limits.results_per_question:
+                    break
+                seen_queries.add(query_key)
+                remaining = limits.results_per_question - len(numeric_results)
+                results, failures = await self._search_with_fallback(
+                    query,
+                    max_results=remaining,
+                    question=question,
+                )
+                searches_performed += 1
+                performed_queries.append(query)
+                question_queries.append(query)
+                provider_failures.extend(failures)
+                numeric_candidates = [
+                    result for result in results
+                    if _has_numerical_data(
+                        f"{result.title} {result.snippet}"
+                    )
+                ]
+                rejected_non_numeric += len(results) - len(numeric_candidates)
+                numeric_results.extend(numeric_candidates)
+                numeric_results = self._dedupe_results(numeric_results)[
+                    :limits.results_per_question
+                ]
+                # One numerical result is enough to stop this query path.
+                # Avoid extra API calls merely to fill the per-question cap.
+                if numeric_results:
+                    break
+
+            numeric_search_log.append({
+                "question": question.question,
+                "queries": question_queries,
+                "numeric_results": len(numeric_results),
+                "rejected_non_numeric_results": rejected_non_numeric,
+            })
+            if not numeric_results:
+                provider_failures.append({
+                    "stage": "numeric_search",
+                    "question": question.question,
+                    "error": "No result snippet contained a numeric metric after a focused retry",
+                })
+            all_results.extend(numeric_results)
 
         all_results = self._dedupe_results(all_results)
 
-        # 3. Select and scrape at most three pages.
+        # 3. Select and scrape up to the configured dashboard page cap.
         selected = self._select_pages(all_results, questions, limits.max_pages)
         scraped, scrape_attempts, scrape_failures = await self._scrape_with_fallback(
             selected, questions
@@ -2365,7 +2645,7 @@ class ResearchClient:
 
         # 4. Verify numerical evidence (separate LLM stage).
         claims = await verify_numerical_evidence(
-            self.llmping, verified_pages, questions, session_id
+            self.model_client, verified_pages, questions, session_id
         )
 
         # 5. Generate graph data (separate LLM stage, strict validation).
@@ -2374,26 +2654,14 @@ class ResearchClient:
             f"({business_context['industry']}). User asked: {user_message}"
         )
         graphs = await generate_graph_data(
-            self.llmping, claims, user_context, session_id
+            self.model_client, claims, user_context, session_id
         )
 
         # 6. Normalize compact response structures.
         sources: list[dict[str, Any]] = []
-        for result in all_results:
-            sources.append(
-                {
-                    "url": result.url,
-                    "title": result.title,
-                    "publisher": (urlparse(result.url).hostname or "").replace(
-                        "www.", ""
-                    ),
-                    "date": str(result.metadata.get("published_time") or ""),
-                    "snippet": result.snippet[:1200],
-                    "sub_query": result.question,
-                    "source": result.url,
-                    "type": "web",
-                }
-            )
+        result_by_url = {
+            normalize_url(result.url): result for result in all_results
+        }
         crawled_contents = [
             {
                 "url": page.url,
@@ -2408,6 +2676,20 @@ class ResearchClient:
             }
             for page in verified_pages
         ]
+        for page in verified_pages:
+            result = result_by_url.get(normalize_url(page.requested_url)) or result_by_url.get(
+                normalize_url(page.url)
+            )
+            sources.append({
+                "url": page.url,
+                "title": page.title,
+                "publisher": (urlparse(page.url).hostname or "").replace("www.", ""),
+                "date": page.published_date,
+                "snippet": " ".join(page.excerpts)[:1200],
+                "sub_query": result.question if result else "",
+                "source": page.url,
+                "type": "web",
+            })
 
         evidence = _build_evidence(verified_pages, claims)
         providers_used = sorted(
@@ -2459,7 +2741,9 @@ class ResearchClient:
             },
             "user_query": user_message,
             "questions": [question.as_dict() for question in questions],
-            "search_queries": [question.search_query for question in questions],
+            "search_queries": performed_queries,
+            "planned_search_queries": [question.search_query for question in questions],
+            "numeric_search": numeric_search_log,
             "searches_performed": searches_performed,
             "pages_selected": len(selected),
             "pages_scraped": pages_scraped,
@@ -2556,8 +2840,8 @@ class ResearchClient:
     ) -> list[dict[str, Any]]:
         """Search for one company and return source records.
 
-        This path only searches (it never scrapes), matching the old
-        WebHunter lookup contract used by the orchestrator.
+        This path searches the configured external providers and returns
+        source records for the orchestrator to verify and summarize.
         """
         templates = {
             "profile": "{company} company profile {industry}",
@@ -2589,8 +2873,3 @@ class ResearchClient:
             }
             for result in results[:5]
         ]
-
-
-# Backward compatibility — the old class names keep working.
-WebHunterClient = ResearchClient
-WebHunterError = ResearchError

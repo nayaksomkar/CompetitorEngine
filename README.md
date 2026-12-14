@@ -2,21 +2,21 @@
 
 CompetitorEngine is a **context-driven competitive-analysis orchestrator**. It understands a business request, plans bounded research, fetches web pages through provider APIs, extracts and verifies structured evidence, produces tables/graphs plus explanations, and reuses the collected context across follow-up questions.
 
-The orchestrator itself does not run a browser and does not scrape pages directly. It talks to two upstreams over HTTP:
+The service does not run a browser. It calls web research and model provider APIs directly:
 
 | Service | Role | Endpoint used |
 |---------|------|---------------|
 | **CompetitorEngine** (this repo) | Planning, orchestration, validation, extraction, context reuse | — |
-| **Internal research module** (`app/services/research.py`) | Jina Search + Reader, Firecrawl search fallback, Crawl4AI scrape fallback | Provider HTTP APIs |
-| **LLMPing** | LLM reasoning, extraction, verification, graph planning, explanations | `POST /chat` |
+| **Research pipeline** (`app/services/research.py`) | Jina Search + Reader, Firecrawl search fallback, Crawl4AI scrape fallback | Provider HTTP APIs |
+| **LangGraph workflow** (`app/services/langgraph_client.py`) | Task routing and model-provider fallback | Provider chat APIs |
 
 ```
-UI ──► Orchestrator (port 8001) ──► Internal research module ──► Jina / Firecrawl / Crawl4AI
+UI ──► FastAPI orchestrator (port 8001) ──► Jina / Firecrawl / Crawl4AI
                     │
-                    └──► LLMPing (reasoning + extraction)
+                    └──► LangGraph workflow ──► configured model APIs
 ```
 
-The orchestrator is **stateless**: conversation state lives in LLMPing (`session_id`) and the UI stores a compact `context_update` in `sessionStorage` and echoes it back on follow-ups. Verified research is additionally carried in `metadata.research`, so follow-ups can explain or chart existing evidence without repeating the whole search.
+The orchestrator is **stateless**: the UI stores a compact `context_update` in `sessionStorage` and echoes it back on follow-ups. Verified research is additionally carried in `metadata.research`, so follow-ups can explain or chart existing evidence without repeating the whole search.
 
 ---
 
@@ -33,17 +33,17 @@ The orchestrator is **stateless**: conversation state lives in LLMPing (`session
 ## How It Works
 
 1. The UI sends a request (form data or a natural-language intent).
-2. The **planner** reads the business context, the session context and any research already collected, then produces at most **3 measurable research questions**. It returns `research_needed: false` when existing evidence already answers the request.
-3. The **collector** runs at most **2 search results per question**, deduplicates URLs, and selects at most **3 unique pages** (one per domain where possible).
-4. **Jina Search** is the primary search provider; **Firecrawl** is used only when Jina returns too few usable results. **Jina Reader** is the primary scraper; **Crawl4AI** is used only when Reader fails. There is no Playwright/Selenium/Chromium dependency.
+2. The **research planner** reads the business and session context, then covers dashboard evidence areas: market metrics, competitor positioning, official products/pricing, customer needs, and SWOT inputs. It can plan up to **2 focused questions** and reuses evidence already collected.
+3. The **collector tools** run at most **2 numerical search results per question**, deduplicate URLs, and select up to **2 unique pages** with a numeric value plus a metric or unit context. If the first search has no numerical snippets, one focused query retry targets reported figures, units, prices, growth or counts.
+4. **Jina Search** is the primary search provider; **Firecrawl** is used only when Jina returns too few usable results. **Jina Reader** is the primary scraper; **Crawl4AI** is used only when Reader fails. Pages without relevant numerical evidence are rejected and excluded from synthesis. There is no Playwright/Selenium/Chromium dependency.
 5. The **verifier** extracts numerical claims and checks each quoted excerpt against the scraped page text and its cited URL. Claims that cannot be grounded are dropped.
 6. The **graph generator** turns verified claims into validated chart datasets. Missing values stay missing; incompatible units are never combined; a chart is not produced when evidence is insufficient.
-7. The synthesis/explanation stage uses a compact verified brief — not full page bodies — and is instructed to label inference, estimates and recommendations separately from verified facts.
-8. The orchestrator merges verified graph output into `data.charts`, derives comparison tables from verified claims when none were returned, and returns research provenance in `metadata.research`.
+7. The dashboard synthesis node uses verified numerical excerpts and a compact evidence brief — not full page bodies — to generate competitor SWOT, market gaps, insights, recommendations and action plans. Malformed JSON advances through the provider chain and gets one type-checked repair attempt. Generated scores and strategic recommendations are treated as analysis; reported facts and prices must match source evidence.
+8. The orchestrator derives charts and side-by-side tables from validated competitor/product data and returns sources plus research provenance in `metadata.research`.
 
-If a named company is not already in the session context, the orchestrator searches the internal research module for it, asks LLMPing to extract a strict profile, and returns it in an `answer` block — all without the UI needing to know where the data came from.
+If a named company is not already in the session context, the orchestrator searches external research provider APIs for it, uses the LangGraph profile-extraction node, and returns it in an `answer` block — all without the UI needing to know where the data came from.
 
-**The orchestrator never fabricates data.** Missing fields are reported in `missing_data`; failed entities are isolated so one failure never breaks the whole response (`status: "partial"`).
+Reported facts are not filled with invented values. Missing evidence leaves fields or chart points empty; analytical scores and recommendations are labeled as assessments and tied to the evidence that informed them. Failed providers are isolated so the configured model fallback chain and web-source fallbacks can continue.
 
 ### Research status fields
 
@@ -65,10 +65,10 @@ Every research response exposes `metadata.research` with:
 |-------|------|----------------|
 | API | `app/main.py`, `app/routers/` | FastAPI app, CORS, health, three routers |
 | Orchestrator | `app/orchestrator.py` | Intent routing, research planning, entity resolution, validation, normalization, chart derivation, context reuse |
-| Research | `app/services/research.py` | Providers, bounded pipeline, planner/verifier/graph LLM stages |
+| Research | `app/services/research.py` | Providers, bounded pipeline, planner/verifier/graph model stages |
 | Schemas | `app/schemas/` | Pydantic v2 request/response contracts |
-| Service clients | `app/services/` | LLMPing adapter + research module/compatibility shim (the only seams to upstreams) |
-| Discovery | `app/services/discovery.py` | Auto-discovers the LLMPing container when its URL is unset |
+| Service clients | `app/services/` | LangGraph task workflow + direct research provider adapters |
+| Model routing | `app/services/langgraph_client.py` | Routes tasks through configured model providers and falls back after provider failures |
 
 See **[ARCHITECTURE.md](ARCHITECTURE.md)** for the full component/data-flow walkthrough.
 
@@ -129,7 +129,7 @@ Response:
 Submit a `FormInput` (`business_name`, `idea`, `industry` required) and get back the full `data` payload directly (no envelope).
 
 ### `POST /api/v1/chat` (legacy chat)
-`{session_id, message, current_analysis, fresh_research}` → `{session_id, answer, mini_charts, metric_cards, sources, research, research_context}`. The orchestrator asks LLMPing whether fresh research is needed and calls the internal research module only if so. `research_context` accumulates prior + fresh evidence for the next turn.
+`{session_id, message, current_analysis, fresh_research}` → `{session_id, answer, mini_charts, metric_cards, sources, research, research_context}`. The LangGraph decision node determines whether fresh research is needed and calls the external research provider APIs only if so. `research_context` accumulates prior + fresh evidence for the next turn.
 
 Full field-by-field contracts: **[ORCHESTRATOR.md](ORCHESTRATOR.md)** (API), **[PARSER.md](PARSER.md)** (UI data inventory), **[FORbacked.md](FORbacked.md)** (backend→UI mapping).
 
@@ -137,30 +137,29 @@ Full field-by-field contracts: **[ORCHESTRATOR.md](ORCHESTRATOR.md)** (API), **[
 
 ## Configuration
 
-All configuration comes from environment variables (`.env` / `.env.example`). LLMPing's URL is optional: when unset, the orchestrator auto-discovers the sibling container at runtime. Research providers are called directly through `httpx`.
+All configuration comes from environment variables (`.env` / `.env.example`). Model providers and web research providers are called directly over HTTPS.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `LLMPING_URL` | `""` | Explicit LLMPing base URL; when set, discovery is skipped entirely |
-| `LLMPING_TIMEOUT` | `60` | httpx timeout for LLMPing |
-| `LLMPING_API_KEY` | — | Sent as `Authorization: Bearer ...` |
+| `LLM_PROVIDER_ORDER` | `groq,gemini,nvidia,openrouter,mistral,cerebras,vercel,requesty` | Provider fallback order; only providers with credentials are used |
+| `LLM_TIMEOUT` | `60` | Timeout per model-provider request |
+| `GROQ_API_KEY` / `MISTRAL_API_KEY` / `GEMINI_API_KEY` / `CEREBRAS_API_KEY` / `NVIDIA_API_KEY` / `OPENROUTER_API_KEY` / `VERCEL_API_KEY` / `REQUESTY_API_KEY` | — | Configure one or more model providers |
+| `LLM_MODEL_*` | provider default | Optional per-provider model ID overrides |
 | `JINA_API_KEY` | — | Jina Search + Reader (primary research provider) |
 | `FIRECRAWL_API_KEY` | — | Firecrawl search (used only when Jina is insufficient) |
 | `CRAWL4AI_API_KEY` | — | Crawl4AI scrape fallback (used only when Reader fails) |
-| `RESEARCH_MAX_QUESTIONS` | `3` | Hard-capped at 3 |
+| `RESEARCH_MAX_QUESTIONS` | `2` | Hard-capped at 2 |
 | `RESEARCH_RESULTS_PER_QUESTION` | `2` | Hard-capped at 2 |
-| `RESEARCH_MAX_PAGES` | `3` | Hard-capped at 3 |
+| `RESEARCH_MAX_PAGES` | `2` | Hard-capped at 2 |
 | `RESEARCH_MAX_RETRIES` | `1` | Hard-capped at 1 |
 | `RESEARCH_SEARCH_TIMEOUT` | `20.0` | Seconds per search request |
 | `RESEARCH_SCRAPE_TIMEOUT` | `30.0` | Seconds per page scrape |
-| `REQUIRE_SERVICE_URLS` | `false` | `true` = refuse to start without an LLMPing URL (fail fast) |
-| `DISCOVERY_CANDIDATES_LLMPING` | — | Extra CSV candidates probed before the built-ins |
 | `SERVICE_HOST` / `SERVICE_PORT` | `0.0.0.0` / `8001` | Bind address / port |
 | `ALLOWED_ORIGINS` | localhost + GitHub Pages | CORS origins, comma-separated |
 
 Research budgets are enforced in code after clamping the configured values, so a misconfigured environment cannot exceed the hard caps.
 
-Discovery order (when `LLMPING_URL` is unset): explicit URL → `host.docker.internal` → Docker DNS service name → `localhost`.
+The configured model-provider order is also the runtime fallback order.
 
 ---
 
@@ -179,7 +178,7 @@ docker build -t competitorengine:latest .
 docker run -d -p 8001:8001 --env-file .env competitorengine:latest
 ```
 
-See **[DOCKER.md](DOCKER.md)** for the two-container topology (llmping:8000, competitorengine:8001) and production (Render) wiring.
+See **[DOCKER.md](DOCKER.md)** for the single-container setup and direct external provider API configuration.
 
 ## Testing
 
@@ -194,8 +193,8 @@ pytest tests/ -v
 | Doc | Covers |
 |-----|--------|
 | **[ARCHITECTURE.md](ARCHITECTURE.md)** | System overview, components, data flows, design principles |
-| **[ORCHESTRATOR.md](ORCHESTRATOR.md)** | API contract, intent routing, "Ask About Any Company" flow, fault tolerance |
+| **[ORCHESTRATOR.md](ORCHESTRATOR.md)** | API contract, intent routing, research flow, context reuse, and fault tolerance |
 | **[PARSER.md](PARSER.md)** | UI data inventory — every field, validation rule, display location |
-| **[SERVICES.md](SERVICES.md)** | Live wire contracts for LLMPing and the research providers |
+| **[SERVICES.md](SERVICES.md)** | LangGraph workflow and direct research provider APIs |
 | **[DOCKER.md](DOCKER.md)** | Container topology, port mappings, env vars, deployment |
 | **[FORbacked.md](FORbacked.md)** | Backend → UI value contract (field → component mapping) |

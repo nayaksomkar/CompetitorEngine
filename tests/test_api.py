@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from app.schemas.business import FormInput
 
 
-SAMPLE_LLMPING_RESPONSE = {
+SAMPLE_MODEL_RESPONSE = {
     "business_summary": "TestCo is an AI analytics platform.",
     "executive_summary": "Strong opportunity in SMB analytics.",
     "market_info": {"size": "$5B", "growth": "12%"},
@@ -87,16 +87,16 @@ def make_form() -> FormInput:
 
 @pytest.fixture
 def client():
-    with patch("app.orchestrator.LLMPingClient") as LLM, \
-         patch("app.orchestrator.WebHunterClient") as WH:
+    with patch("app.orchestrator.get_default_model_client") as LLM, \
+         patch("app.orchestrator.ResearchClient") as Research:
         llm_instance = AsyncMock()
-        llm_instance.chat = AsyncMock(return_value=SAMPLE_LLMPING_RESPONSE)
-        wh_instance = AsyncMock()
-        wh_instance.research = AsyncMock(return_value={
+        llm_instance.chat = AsyncMock(return_value=SAMPLE_MODEL_RESPONSE)
+        research_instance = AsyncMock()
+        research_instance.research = AsyncMock(return_value={
             "competitor_research": {"sources": ["https://example.com/raw"]}
         })
         LLM.return_value = llm_instance
-        WH.return_value = wh_instance
+        Research.return_value = research_instance
         from app.main import app
         with TestClient(app) as c:
             yield c

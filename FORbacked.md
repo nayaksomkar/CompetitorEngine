@@ -13,7 +13,7 @@
 |---|---|---|
 | `PARSER.md` | UI data inventory — per-field display rules, validation, defaults | **Authoritative for UI rendering/formatting** |
 | `ORCHESTRATOR.md` | Current API contract (`/api/v1/parser/execute`), response envelope, field→UI mapping, error handling | **Authoritative for API contract** |
-| `SERVICES.md` | Live LLMPing + research provider wire contracts and client seams | Supporting |
+| `SERVICES.md` | Live LangGraph model workflow + research provider wire contracts and client seams | Supporting |
 | `DOCKER.md` | Ops/deployment, container topology, env vars | Supporting |
 | `README.md` | App overview + **legacy** backend wiring (`/api/v1/analyze`, old chart schema) | Legacy — predates the orchestrator (see Conflict C1) |
 
@@ -40,7 +40,7 @@
 - **Resolution:** `PARSER.md` provides the only complete, field-level Report UI contract, so `reports[]` (array of Report objects) is the documented UI shape. **The reconciliation between `ORCHESTRATOR.md`'s `report` string and `PARSER.md`'s `reports[]` array is Undetermined** — no document describes a transformation from a report string into Report objects.
 
 ### C4 — `pricingTier` enum: "Mid-range" vs "Mid" — **Undetermined (cosmetic)**
-- **ORCHESTRATOR.md §5.1 (LLMPing schema)**: `Premium | Mid-range | Budget | Ultra-Premium | unknown`.
+- **ORCHESTRATOR.md §5.1 (LangGraph model workflow schema)**: `Premium | Mid-range | Budget | Ultra-Premium | unknown`.
 - **PARSER.md §9 (normalization)**: `Budget, Mid, Premium, Ultra-Premium`.
 - **Resolution:** Undetermined. The UI displays the raw string in a gray badge (PARSER.md §2.2), so both values render identically; the canonical enum value sent by the backend is not settled by the docs.
 
@@ -54,10 +54,9 @@
 - **ORCHESTRATOR.md §13.1**: `{ "status": "ok", "service": "orchestrator", "version": "2.1.0" }` (fuller).
 - **Resolution:** Not a contradiction — README shows the minimal shape; `ORCHESTRATOR.md` documents the full orchestrator health payload.
 
-### C7 — `charts` container shape — **Undetermined**
-- **PARSER.md §2.13**: `charts` is an **object** with 8 named slots (`marketShare`, `marketSharePie`, `growth`, `growthPie`, `pricing`, `pricingPie`, `featureAdoption`, `featureAdoptionPie`), each a `ChartData`.
-- **ORCHESTRATOR.md §6.1** and **README.md**: `charts` is an **array** `[...]` of chart objects.
-- **Resolution:** Undetermined. `PARSER.md`'s named slots are the only documented mapping of specific charts to UI locations (§10 derivation table); whether the wire format is a keyed object or ordered array is not settled. The actual code returns `charts` as `list[ChartData]` (array).
+### C7 — `charts` container shape — **Resolved**
+- `charts` is an array of `ChartData` objects. Each chart is identified by `title` and `kind`; available charts depend on validated source-backed values.
+- The backend derives charts from competitor, product, pricing and research records. Relative pie charts are labeled as relative, and market-share pie charts are emitted only when the validated values cover approximately 100% of the market.
 
 ### C8 — `data` payload for `question` intents
 - **ORCHESTRATOR.md §5.2**: `"data": { /* existing analysis, unchanged for question intents */ }`.
@@ -95,6 +94,142 @@ User sees "Fragante" in the card header
 ```
 
 ---
+
+## 2.1 Actual UI Request → Backend Work → Response
+
+Use `POST /api/v1/parser/execute` for the dashboard flow. The body is wrapped in `parser_input`; the UI sends the business form on first load, then sends the returned context and current analysis with follow-up actions.
+
+```mermaid
+sequenceDiagram
+  participant UI
+  participant API as FastAPI Parser API
+  participant O as Orchestrator
+  participant R as Research providers
+  participant G as LangGraph model providers
+  UI->>API: POST /api/v1/parser/execute {parser_input}
+  API->>O: validate and route intent
+  O->>G: plan up to 2 numerical research questions
+  G-->>O: typed research plan
+  O->>R: search candidates; fetch up to 2 eligible pages
+  R-->>O: page text + numeric evidence
+  O->>G: verify claims, build charts, synthesize typed JSON
+  G-->>O: analysis fields / typed fallback
+  O-->>API: ParserOutput envelope
+  API-->>UI: data + status + provenance + context_update
+  UI->>UI: render returned values; save context_update
+```
+
+### First request: bootstrap
+
+```http
+POST /api/v1/parser/execute
+Content-Type: application/json
+```
+
+```json
+{
+  "parser_input": {
+    "intent": "bootstrap",
+    "session_id": "ui-generated-session-id",
+    "requested_count": 3,
+    "form_input": {
+      "business_name": "Scentra",
+      "idea": "Premium fragrance brand",
+      "industry": "Fragrance",
+      "geography": "India",
+      "competitors": ["Forest Essentials", "Kama Ayurveda"],
+      "research_goals": ["competitor_pricing", "market_metrics"]
+    }
+  }
+}
+```
+
+`business_name`, `idea`, and `industry` are required inside `form_input`. Other form fields are optional. `requested_count` is limited to 1–3 competitors; it is separate from the research budget of at most 2 questions and 2 fetched pages.
+
+### Response envelope
+
+The parser endpoint returns a `ParserOutput` object. `data` is the dashboard analysis; `answer` is used for question/compare/explain responses and is usually null on bootstrap. Arrays can be empty and fields can be partial when evidence or provider results do not support them.
+
+The envelope uses names such as `context_update`, `missing_data`, and `result_counts`; `data` and its nested domain objects also include declared camelCase fields such as `businessName` and `marketShare`. Follow the API model's declared field names and the existing `HttpApi` normalization behavior rather than assuming one naming style for the entire response.
+
+```json
+{
+  "intent": "bootstrap",
+  "status": "partial",
+  "data": {
+    "businessName": "Scentra",
+    "industry": "Fragrance",
+    "executive_summary": "...",
+    "competitors": [],
+    "products": [],
+    "pricing_tiers": [],
+    "market_gaps": [],
+    "insights": [],
+    "recommendations": [],
+    "action_plan": [],
+    "charts": [],
+    "sources": [],
+    "metadata": {
+      "model_used": "provider/model",
+      "processing_time_ms": 0,
+      "research": {
+        "status": "partial",
+        "stages": {},
+        "questions": [],
+        "search_queries": [],
+        "pages_scraped": 0,
+        "numerical_claims": [],
+        "graphs": [],
+        "limits": {
+          "max_questions": 2,
+          "results_per_question": 2,
+          "max_pages": 2,
+          "max_retries": 1
+        },
+        "provider_failures": []
+      }
+    }
+  },
+  "answer": null,
+  "missing_data": [],
+  "context_update": {},
+  "result_counts": {"requested": 3, "retrieved": 2, "valid": 2, "displayed": 2},
+  "operations_performed": [],
+  "entity_statuses": {"competitors": []},
+  "derived_data": {"charts_generated": [], "calculations_performed": []},
+  "ui_state": {"active_tab": "overview", "highlighted_entities": [], "result_counts": {}},
+  "error": null
+}
+```
+
+This is a shape example, not guaranteed values. The envelope `status` can be `success`, `partial`, or `error`; arrays, counts, stages, and provenance reflect that run. `data.metadata.research.analysis_fallback` may contain a short reason when model synthesis could not return valid JSON, while the response still carries any validated research data.
+
+### Follow-up request and response
+
+For a follow-up, send the same session ID, the user message, the latest full `data` object as `current_analysis`, and the latest `context_update`. A dashboard action can also be sent using the documented `action` object.
+
+```json
+{
+  "parser_input": {
+    "intent": "question",
+    "session_id": "ui-generated-session-id",
+    "message": "How does Kama compare on price?",
+    "current_analysis": {"businessName": "Scentra", "metadata": {}},
+    "context_update": {"version": 1, "business": {}, "entities": {}, "research": {}}
+  }
+}
+```
+
+The response uses the same top-level envelope. The existing analysis remains under `data`; the new answer appears under `answer.summary`, with optional `answer.competitors`, `answer.comparedTo`, `answer.sources`, and `answer.research`. The response's updated `context_update` should replace the stored context for the next request. For `explain`, the answer can also contain `question`, `explanation`, and `evidence`.
+
+### UI rendering rules for live results
+
+- Render `data` sections from the response; do not substitute screenshot/demo values when a live array or metric is missing.
+- Use `data.sources` and per-answer `answer.sources` for citations. Research pages are only retained after numerical relevance checks, so the live source list contains at most 2 fetched pages per analysis run and may be empty.
+- Read `data.metadata.research.status` and `stages` for research outcome; read `missing_data` and `entity_statuses` for partial entities and unavailable fields.
+- Treat envelope `status: "partial"` as renderable data with gaps. Treat `status: "error"` as a failed request and show `error` when present.
+- Save `context_update` after every response and send it with the next turn. Keep `current_analysis` separately for follow-up rendering and request context.
+- For HTTP errors such as `502`, the route returns FastAPI's error body (`{"detail":"Upstream service error: ..."}`), not the normal `ParserOutput` envelope; keep the current screen/context and show a retryable error state.
 
 ## 3. Transport & Endpoints
 
@@ -257,7 +392,7 @@ Formatted values visible to user
 | `funding` | string | Stat | Direct | Missing → "—" |
 | `founded` | string | Stat | Direct | Missing → "—" |
 | `hq` | string | Stat; ComparisonTable "HQ" column | Direct | "—" (partial-entity rule) |
-| `marketShare` | number (0–100) | Stat; ComparisonTable "Share" column | "%" suffix appended; clamped to 0–100; redistributed if sum ≠ 100 across competitors (§4.1) | Clamped/ redistributed; validation: sum must equal 100 (±1 rounding tolerance, §11) |
+| `marketShare` | number (0–100) | Stat; ComparisonTable "Share" column | "%" suffix appended; clamped to 0–100; source-reported values are not rescaled | Clamped to 0–100; unavailable values remain null |
 | `growthRate` | number (percentage, can be negative) | Stat; ComparisonTable "Growth" column | "%" suffix; **green text if > 30** | Default: 0 (§4.1) |
 | `pricingTier` | string (e.g. Premium, Ultra-Premium) | Gray badge; ComparisonTable "Pricing tier" | Direct string (enum conflict C4) | Not documented |
 | `marketPosition` | enum Leader/Challenger/Niche/Emerging | Badge; ComparisonTable "Position" | Badge color: Leader=red, Challenger=violet, Niche=green, Emerging=amber | Default: "Emerging" (§4.1); ORCHESTRATOR.md also allows "unknown" |
@@ -323,7 +458,7 @@ Dynamic limits: 6–9 pricing tiers for dynamic data (static sample: 10).
 | `difficultyScore` | number (0–100) | Progress bar "/100" (rose) | Same, rose color | Clamped |
 | `affectedSegments` | string[] | Blue badges | Direct | — |
 
-Dynamic limits: 2–3 market gaps (static sample: 4).
+Evidence-dependent output: typically 2–4 market gaps; the backend permits up to 4 in the target dashboard shape.
 
 ### 6.6 InsightItem — PARSER.md §2.6 (InsightCard)
 
@@ -388,13 +523,14 @@ Dynamic limits: 2–3 reports (static sample: 3). See Conflict C3 for the `repor
 | `series[].points[].value` | Hover tooltip value / bar height / point position | Direct numeric use | — |
 | `series[].points[].color` | Optional per-point color override | Direct, optional | Absent → series color |
 
-**Chart derivation (PARSER.md §10)** — charts are backend-derived from other data:
-- `marketShare` bar chart + `marketSharePie` ← `competitors[].marketShare`
-- `growth` bar chart + `growthPie` ← `competitors[].growthRate`
-- `pricing` bar chart + `pricingPie` ← `pricingTiers[].priceMonthly`
-- `featureAdoption` bar chart + `featureAdoptionPie` ← `products[].features[].adoption`
+**Chart derivation (PARSER.md §10)** — charts are backend-derived from validated records:
+- `Market Share` bar ← source-reported `competitors[].marketShare`; a pie is added only when the cited categories sum to approximately 100%.
+- `Growth Rate` bar ← source-reported `competitors[].growthRate`; `YoY Growth Share (Relative)` pie ← normalized positive growth contributions.
+- `Pricing` bar ← `pricingTiers[].priceMonthly`; a separately labeled relative-price pie is used for the listed values.
+- `Average 50ml EDP Price` bar ← comparable 50 ml EDP products with verified `startingPrice`.
+- `Feature Adoption by Competitor` line ← published `products[].features[].adoption` grouped by competitor; missing points stay missing.
 
-Consistency rules (§11.4): chart series must reference real competitor IDs; pie must match bar data; colors consistent per entity across charts. Retry fallback for failed chart generation: **show "No data available"** (§4.2).
+Chart series use stable competitor colors. Partial or incomparable source data is not rescaled to look complete; unsupported charts are omitted.
 
 Legacy README chart example (for reference, old schema): `{ "chart_type": "bar", "labels": ["Le Labo", "Byredo", "Replica"], "datasets": [{ "name": "Market Share", "color": "#10a37f", "values": [8, 6, 11] }] }`.
 
@@ -408,9 +544,9 @@ Legacy README chart example (for reference, old schema): `{ "chart_type": "bar",
 | `snippet` | string (optional) | Body text | Direct | Optional |
 | `url` | string (optional) | External link icon | Presence → icon rendered | Optional — absent → no link icon |
 
-Research search results (internal to backend, ORCHESTRATOR.md §5.1) have the same shape: `{title, url, snippet}` — up to 5 returned by the Jina Search lookup, kept by relevance, deduplicated by domain. These flow into `sources[]` and per-entity `sources[]`.
+Research sources returned to the UI are fetched pages with relevant numerical evidence, deduplicated by URL, with a maximum of 2 pages. They are not the unfiltered search-result list.
 
-Dynamic limits: 4–6 sources (static sample: 8). Retry policy: 0 retries — on failure, **omit sources** (§4.2).
+For full analysis, the backend returns 0–2 fetched sources containing relevant numerical evidence; the static sample data remains unchanged. If none qualify, omit source cards for live analysis and render the partial-evidence state described above.
 
 ### 6.11 Explanation — PARSER.md §2.11 ("Explain this" modal)
 
@@ -467,6 +603,13 @@ These appear in the orchestrator's success response but have **no field-level UI
 | `metadata.confidence` | number (0–1 scale) | `0.85` | Not documented. **Note scale differs from `insights[].confidence` and `lookupConfidence` (0–100)** |
 | `metadata.processing_time_ms` | int | `4500` | Not documented |
 | `metadata.research` | object (compact provenance) | `{ "status": "completed", "stages": {...}, "questions": [], "numerical_claims": [], "graphs": [], "evidence": [], "limits": {...} }` | Additive research provenance. Bootstrap: `metadata.research`; question/compare/explain: `answer.research`. Full shape in ORCHESTRATOR.md §6.4. UI may ignore it — every research state is also derivable from `status`/`stages`. |
+
+### Research UI contract
+
+- Research plans contain at most **2 questions**; at most **2 unique pages** are fetched. `metadata.research.limits` reports the effective limits for the request.
+- A page is eligible only when its search result indicates relevant numerical evidence; after fetching, it is retained only if the page itself contains relevant numerical evidence. Sources and factual values must come from these retained pages.
+- The backend may return fewer than two sources, no numerical claims, or partial/empty dashboard sections. Render the values actually returned; do not fill missing facts, chart points, or source cards with sample values.
+- `metadata.research.status`, `stages`, `pages_scraped`, `numerical_claims`, `graphs`, and `provider_failures` describe evidence collection. An optional `metadata.research.analysis_fallback` string means model synthesis could not produce valid structured JSON; the response can still contain sources and verified charts. Show a restrained partial-analysis state while retaining any validated data.
 
 ### 6.15 Context update (stored by UI in `sessionStorage`) — PARSER.md §7 / ORCHESTRATOR.md §8
 
@@ -540,7 +683,7 @@ Values originating from the API/backend (summary — full per-field detail in §
 - Diagnostics: `missing_data[].{field, reason, severity}`, `evicted_entities[]`, `error`, `operations_performed[]`, `derived_data`, `ui_state.{active_tab, highlighted_entities}`.
 - Session context: `context_update` (stored in sessionStorage, echoed back).
 - Orchestrator-only fields listed in §6.14 (business_summary, market_info, metadata, etc.).
-- Internal pipeline values that never reach the UI directly: research query templates (`"{company} company profile {industry}"`, `"{company} pricing {industry}"`, `"{company} competitors market share"`), the bounded research plan (`≤3 questions`, `≤2 results/question`, `≤3 pages`), LLMPing extraction schema (`confidence` 0–100, `sourceCount`), env vars (`LLMPING_URL`, `JINA_API_KEY`, `FIRECRAWL_API_KEY`, `CRAWL4AI_API_KEY`, `LLMPING_TIMEOUT` 60s, `RESEARCH_*` limits/timeouts, `SERVICE_HOST`, `SERVICE_PORT`, `LOG_LEVEL`, `LLMPING_API_KEY` sent as `Authorization: Bearer ...`).
+- Internal pipeline values that never reach the UI directly: research query templates (`"{company} company profile {industry}"`, `"{company} pricing {industry}"`, `"{company} competitors market share"`), the dashboard-focused research plan (`≤2 questions`, `≤2 results/question`, `≤2 fetched pages`), LangGraph model workflow extraction schema (`confidence` 0–100, `sourceCount`), env vars (`LLM_PROVIDER_ORDER`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `GEMINI_API_KEY`, `CEREBRAS_API_KEY`, `NVIDIA_API_KEY`, `OPENROUTER_API_KEY`, `VERCEL_API_KEY`, `REQUESTY_API_KEY`, `JINA_API_KEY`, `FIRECRAWL_API_KEY`, `CRAWL4AI_API_KEY`, `LLM_TIMEOUT` 60s, `RESEARCH_*` limits/timeouts, `SERVICE_HOST`, `SERVICE_PORT`, `LOG_LEVEL`, `LLM_MODEL_*` optional model overrides).
 
 ---
 
@@ -567,7 +710,7 @@ Values the **frontend** calculates/formats/combines from backend data (per PARSE
 | Warnings list | `missing_data[]` | `filter(m => m.severity === 'warning')` (ORCHESTRATOR.md §9.3) |
 | Eviction toast text | `evicted_entities[]` | "{EntityName} moved to history" (entity name interpolated, ORCHESTRATOR.md §8.4) |
 
-Backend-side derived values (calculated by the parser/orchestrator, not the UI): `marketShare` normalization to sum 100 (§4.1, "calculate" operation), chart generation from raw metrics (§10), slug IDs from names, `result_counts`, `derived_data`, `ui_state`.
+Backend-side derived values (calculated by the parser/orchestrator, not the UI): chart generation from validated metrics (§10), relative growth/price shares where explicitly labeled, slug IDs from names, `result_counts`, `derived_data`, and `ui_state`. Source-reported market shares are clamped but never rescaled.
 
 ---
 
@@ -605,7 +748,7 @@ Every placeholder/dynamic value mentioned in the docs, with the 6 required point
 6. **`{rationale}`, `{owner}`, `{effort}`, `{impact}`, `{horizon}` in "Why:/Owner:/Effort:/Impact:/Horizon: {…}"** — Provided by: `actionPlan[]` fields. Appears: ActionPlanList items. Formatted: static prefixes. Unavailable: not documented. Real backend values.
 7. **`{impact}` in "Impact: {impact}" (insights)** — Provided by: `insights[].impact`. Appears: InsightCard badge. Formatted: static prefix + enum, color High=red/Medium=amber/Low=gray. Unavailable: default "Medium". Real backend value.
 8. **`{company}` / `{industry}` in research query templates** — Provided by: orchestrator (extracted from user `message` + `context_update.business.industry`). Expected: company/industry strings. Appears: backend search queries only — **never displayed in the UI**. Real backend-internal placeholders.
-9. **`{company_name}`, `{title_1}`, `{snippet_1}` in the LLMPing extraction prompt** — Provided by: orchestrator from research search results. Backend-internal only; never displayed.
+9. **`{company_name}`, `{title_1}`, `{snippet_1}` in the LangGraph model workflow extraction prompt** — Provided by: orchestrator from research search results. Backend-internal only; never displayed.
 10. **`{name}` in "{EntityName} moved to history" toast** — Provided by: `evicted_entities[]`. Appears: eviction toast. Formatted: entity name + static suffix. Unavailable: toast only shown when eviction occurs. Real backend value.
 11. **`answer.competitors[].id` values like "fragante-s1" (source ids)** — Provided by: backend. Expected: string ids. Appears: internal keys; UI displays `title`/`publisher`/`date`, not ids. Static-ish backend identifiers.
 12. **`session_id`** — Provided by: **the UI itself** (UI-generated UUID, ORCHESTRATOR.md §4.2). Expected: stable session identifier. Appears: request payloads only. Static frontend-generated value (not backend).
@@ -622,7 +765,6 @@ Every placeholder/dynamic value mentioned in the docs, with the 6 required point
 
 - **C3**: reconciliation of `report` (string, ORCHESTRATOR.md) vs `report` (object, README) vs `reports[]` (array, PARSER.md) — **Undetermined**; PARSER.md's `reports[]` is the only field-level UI contract.
 - **C4**: canonical `pricingTier` enum ("Mid-range" vs "Mid") — **Undetermined** (cosmetic; raw string displayed).
-- **C7**: `charts` as named object (PARSER.md) vs array (ORCHESTRATOR.md/README) — **Undetermined**.
 - 2-char logo: which 2 characters are derived from `name` — not documented.
 - `insights[].category === "Insight"` badge color — not documented (only 4 of 5 enum values have colors).
 - `metric_cards[]` (MetricCard) schema — not documented; only UI mapping ("KPI cards").
@@ -655,7 +797,7 @@ Authoritative quick-reference. Fields marked *(legacy)* are from README.md's old
 | `competitors[].funding` | string | Funding info | Stat | None | "—" |
 | `competitors[].founded` | string | Founding info | Stat | None | "—" |
 | `competitors[].hq` | string | Headquarters | Stat; "HQ" column | None | "—" |
-| `competitors[].marketShare` | number 0–100 | Share % | Stat; "Share" column | + "%" suffix; clamped; redistributed to sum 100 | Clamped/redistributed |
+| `competitors[].marketShare` | number 0–100 | Share % | Stat; "Share" column | + "%" suffix; clamped without rescaling | Preserves source-reported value |
 | `competitors[].growthRate` | number | Growth % | Stat; "Growth" column | + "%"; green if > 30 | Default 0 |
 | `competitors[].pricingTier` | string | Tier label | Gray badge; "Pricing tier" column | Raw string (enum conflict C4) | — |
 | `competitors[].marketPosition` | enum | Position label | Badge; "Position" column | Leader=red, Challenger=violet, Niche=green, Emerging=amber | Default "Emerging" |
@@ -687,7 +829,7 @@ Authoritative quick-reference. Fields marked *(legacy)* are from README.md's old
 | `reports[].type` | enum | Report class | Blue badge | None | Default "Executive Summary" |
 | `reports[].pages` | number | Length | "{n} pages" gray badge | + " pages" suffix | — |
 | `reports[].sections[].heading` | string | Section heading | Expandable list heading | Uppercased | — |
-| `data.charts` (object per PARSER.md / array per ORCHESTRATOR.md — C7) | ChartData[] | Visualizations | Chart components (custom SVG: bar/line/area/radar/pie) | `kind` → renderer; derived from marketShare/growthRate/priceMonthly/adoption | Retry fails → "No data available" |
+| `data.charts` | ChartData[] | Visualizations | Chart components (custom SVG: bar/line/area/radar/pie) | `kind` → renderer; derived from validated marketShare/growthRate/prices/adoption | Missing or insufficient evidence → chart omitted |
 | `charts[].series[].points[].value` | number | Data point | Bar height / point position / tooltip | Direct numeric use | — |
 | `data.swot` | object | Business SWOT | SwotGrid 4-panel (emerald/rose/sky/amber) | None | — |
 | `data.sources[]` | array | Citations | SourcesList | `{publisher} · {date}` byline; `url` → external link icon | 0 retries → omitted |

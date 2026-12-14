@@ -1,16 +1,13 @@
 import structlog
-from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.config import settings
-from app.orchestrator import get_resolved_upstreams
 from app.routers.chat import router as chat_router
 from app.routers.overview import router as overview_router
 from app.routers.parser import router as parser_router
-from app.services.llmping_client import LLMPingClient
+from app.services.langgraph_client import get_model_runtime_info
 
 # Configure structlog
 structlog.configure(
@@ -34,43 +31,16 @@ structlog.configure(
 logger = structlog.get_logger(__name__)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Startup: resolve the LLMPing service URL via discovery.
-
-    Discovery is non-blocking on the request path — the LLMPing client
-    also resolves lazily on first call if startup resolution fails.
-    Research runs in-process and needs no upstream resolution.
-    """
-    llmping = LLMPingClient()
-    try:
-        llm_url = await llmping.resolve()
-        if llm_url:
-            logger.info("upstream_resolved", service="llmping", url=llm_url)
-        else:
-            logger.warning("upstream_unresolved", service="llmping")
-        logger.info(
-            "research_provider_mode",
-            mode="internal",
-            providers="jina,firecrawl,crawl4ai",
-        )
-    finally:
-        await llmping.close()
-    yield
-
-
 app = FastAPI(
     title="CompetitorEngine",
     description=(
-        "Competitive-analysis orchestrator. Runs bounded web research "
-        "internally through Jina AI, Firecrawl, and Crawl4AI, and "
-        "delegates reasoning to LLMPing via HTTP. Auto-discovers the "
-        "LLMPing service when LLMPING_URL is not set."
+        "Competitive-analysis agent. Runs bounded web research through "
+        "Jina AI, Firecrawl, and Crawl4AI, then uses a LangGraph workflow "
+        "with configurable model-provider fallback."
     ),
     version="2.1.0",
     docs_url="/docs",
     redoc_url="/redoc",
-    lifespan=lifespan,
 )
 
 # CORS — hardcoded allowed origins (Render env override workaround).
@@ -100,7 +70,6 @@ async def health_check():
 
 @app.get("/", tags=["root"])
 async def root():
-    resolved = get_resolved_upstreams()
     return {
         "service": "CompetitorEngine",
         "version": "2.1.0",
@@ -111,15 +80,8 @@ async def root():
             "chat": "POST /api/v1/chat",
             "parser": "POST /api/v1/parser/execute",
         },
-        "upstream": {
-            "llmping": settings.llmping_url,
-            "research": "internal (jina,firecrawl,crawl4ai)",
-        },
-        "upstream_resolved": resolved,
-        "discovery": {
-            "enabled": not settings.require_service_urls,
-            "timeout_seconds": settings.discovery_timeout_seconds,
-        },
+        "model_runtime": get_model_runtime_info(),
+        "research_providers": ["jina", "firecrawl", "crawl4ai"],
     }
 
 

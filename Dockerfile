@@ -1,15 +1,13 @@
 FROM python:3.11-slim
 
 LABEL org.opencontainers.image.title="CompetitorEngine" \
-      org.opencontainers.image.description="Competitor analysis orchestrator (internal research + LLMPing)" \
+      org.opencontainers.image.description="Competitive analysis agent (LangGraph + external research APIs)" \
       org.opencontainers.image.source="https://github.com/your-org/CompetitorEngine" \
       org.opencontainers.image.licenses="MIT"
 
 WORKDIR /app
 
-# LLMPing is the only external service. Web research is performed in-process
-# through provider APIs (Jina AI, Firecrawl, Crawl4AI) configured by env vars.
-ENV LLMPING_URL=https://llmping.onrender.com
+# LangGraph calls configured model APIs and direct research provider APIs.
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

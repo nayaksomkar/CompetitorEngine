@@ -10,8 +10,8 @@ from app.schemas.output import (
     ChatResponse,
     ParserOutput,
 )
-from app.services.llmping_client import LLMPingClient, LLMPingError
-from app.services.webhunter_client import WebHunterClient, WebHunterError
+from app.services.langgraph_client import LangGraphClient, LLMError
+from app.services.research import ResearchClient, ResearchError
 
 
 FULL_LLM_RESPONSE = {
@@ -148,19 +148,19 @@ def make_orchestrator(
     research_response=None,
     chat_response=None,
 ) -> Orchestrator:
-    llmping = AsyncMock(spec=LLMPingClient)
+    model_client = AsyncMock(spec=LangGraphClient)
     if chat_response is not None:
-        llmping.chat = AsyncMock(side_effect=[chat_response, llm_response])
+        model_client.chat = AsyncMock(side_effect=[chat_response, llm_response])
     else:
-        llmping.chat = AsyncMock(return_value=llm_response)
+        model_client.chat = AsyncMock(return_value=llm_response)
 
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.research = AsyncMock(
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.research = AsyncMock(
         return_value=research_response
         or {"competitor_research": {"sources": ["https://example.com/raw"]}}
     )
 
-    return Orchestrator(llmping=llmping, webhunter=webhunter)
+    return Orchestrator(model_client=model_client, research_client=research_client)
 
 
 # ── Bootstrap tests ─────────────────────────────────────────
@@ -245,32 +245,32 @@ async def test_parser_bootstrap_error_when_no_business_name():
 
 
 @pytest.mark.asyncio
-async def test_parser_bootstrap_retries_on_llmping_failure():
+async def test_parser_bootstrap_retries_on_model_client_failure():
     """Bootstrap should retry up to 2 times before failing."""
-    llmping = AsyncMock(spec=LLMPingClient)
-    llmping.chat = AsyncMock(
-        side_effect=LLMPingError("LLM down")
+    model_client = AsyncMock(spec=LangGraphClient)
+    model_client.chat = AsyncMock(
+        side_effect=LLMError("LLM down")
     )
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.research = AsyncMock(return_value={})
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.research = AsyncMock(return_value={})
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(make_parser_input(form_input=make_form()))
     assert result.status == "error"
     # 1 initial + 2 retries = 3 calls
-    assert llmping.chat.call_count == 3
+    assert model_client.chat.call_count == 3
 
 
 @pytest.mark.asyncio
-async def test_parser_bootstrap_continues_when_webhunter_fails():
-    """WebHunter failure should not break the analysis."""
-    llmping = AsyncMock(spec=LLMPingClient)
-    llmping.chat = AsyncMock(return_value=FULL_LLM_RESPONSE)
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.research = AsyncMock(
-        side_effect=WebHunterError("WebHunter down")
+async def test_parser_bootstrap_continues_when_research_client_fails():
+    """Research provider failure should not break the analysis."""
+    model_client = AsyncMock(spec=LangGraphClient)
+    model_client.chat = AsyncMock(return_value=FULL_LLM_RESPONSE)
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.research = AsyncMock(
+        side_effect=ResearchError("Research provider down")
     )
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(make_parser_input(form_input=make_form()))
     assert result.status in ("success", "partial")
@@ -301,13 +301,13 @@ async def test_bootstrap_preserves_each_successful_requested_lookup(
     """A failed requested competitor does not discard other lookups."""
     import app.orchestrator as orchestrator_module
 
-    monkeypatch.setattr(orchestrator_module, "_LOOKUP_WH_RETRIES", 0)
-    monkeypatch.setattr(orchestrator_module, "_LOOKUP_WH_DELAY_S", 0)
+    monkeypatch.setattr(orchestrator_module, "_LOOKUP_RESEARCH_RETRIES", 0)
+    monkeypatch.setattr(orchestrator_module, "_LOOKUP_RESEARCH_DELAY_S", 0)
     response = dict(FULL_LLM_RESPONSE)
     response["competitors"] = []
-    llmping = AsyncMock(spec=LLMPingClient)
-    llmping.chat = AsyncMock(return_value=response)
-    llmping.extract_profile = AsyncMock(return_value={
+    model_client = AsyncMock(spec=LangGraphClient)
+    model_client.chat = AsyncMock(return_value=response)
+    model_client.extract_profile = AsyncMock(return_value={
         "description": "Sourced competitor profile",
         "marketPosition": "Challenger",
         "pricingTier": "",
@@ -316,13 +316,13 @@ async def test_bootstrap_preserves_each_successful_requested_lookup(
         "strengths": ["Verified strength"],
         "weaknesses": ["Verified weakness"],
     })
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.research = AsyncMock(return_value={})
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.research = AsyncMock(return_value={})
 
     async def search_company(company, _industry, _metric):
         index = ["CompA", "CompB", "CompC"].index(company)
         if index >= successful_lookups:
-            raise WebHunterError(f"provider timeout for {company}")
+            raise ResearchError(f"provider timeout for {company}")
         return [
             {
                 "url": f"https://evidence.example/{company.lower()}/{source_id}",
@@ -332,8 +332,8 @@ async def test_bootstrap_preserves_each_successful_requested_lookup(
             for source_id in range(2)
         ]
 
-    webhunter.search_company = AsyncMock(side_effect=search_company)
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    research_client.search_company = AsyncMock(side_effect=search_company)
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
     result = await orch.execute(
         make_parser_input(form_input=make_form(), requested_count=3)
     )
@@ -351,24 +351,24 @@ async def test_bootstrap_preserves_each_successful_requested_lookup(
 async def test_bootstrap_distinguishes_empty_timeout_and_provider_failure(monkeypatch):
     import app.orchestrator as orchestrator_module
 
-    monkeypatch.setattr(orchestrator_module, "_LOOKUP_WH_RETRIES", 0)
-    monkeypatch.setattr(orchestrator_module, "_LOOKUP_WH_DELAY_S", 0)
+    monkeypatch.setattr(orchestrator_module, "_LOOKUP_RESEARCH_RETRIES", 0)
+    monkeypatch.setattr(orchestrator_module, "_LOOKUP_RESEARCH_DELAY_S", 0)
     response = dict(FULL_LLM_RESPONSE)
     response["competitors"] = []
-    llmping = AsyncMock(spec=LLMPingClient)
-    llmping.chat = AsyncMock(return_value=response)
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.research = AsyncMock(return_value={})
+    model_client = AsyncMock(spec=LangGraphClient)
+    model_client.chat = AsyncMock(return_value=response)
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.research = AsyncMock(return_value={})
 
     async def search_company(company, _industry, _metric):
         if company == "CompA":
             return []
         if company == "CompB":
-            raise WebHunterError("request timed out")
-        raise WebHunterError("upstream returned 503")
+            raise ResearchError("request timed out")
+        raise ResearchError("upstream returned 503")
 
-    webhunter.search_company = AsyncMock(side_effect=search_company)
-    result = await Orchestrator(llmping=llmping, webhunter=webhunter).execute(
+    research_client.search_company = AsyncMock(side_effect=search_company)
+    result = await Orchestrator(model_client=model_client, research_client=research_client).execute(
         make_parser_input(form_input=make_form(), requested_count=3)
     )
 
@@ -386,8 +386,8 @@ async def test_bootstrap_distinguishes_empty_timeout_and_provider_failure(monkey
 @pytest.mark.asyncio
 async def test_structured_supporting_data_action_does_not_start_chat():
     """An empty business-source action returns an honest result promptly."""
-    llmping = AsyncMock(spec=LLMPingClient)
-    webhunter = AsyncMock(spec=WebHunterClient)
+    model_client = AsyncMock(spec=LangGraphClient)
+    research_client = AsyncMock(spec=ResearchClient)
     parser_input = ParserInput(
         intent="question",
         message="Show supporting data for the selected business using the current analysis.",
@@ -407,35 +407,35 @@ async def test_structured_supporting_data_action_does_not_start_chat():
         },
     )
 
-    result = await Orchestrator(llmping=llmping, webhunter=webhunter).execute(
+    result = await Orchestrator(model_client=model_client, research_client=research_client).execute(
         parser_input
     )
 
     assert result.status == "partial"
     assert result.missing_data[0].field == "competitors[FlowPilot]"
     assert "did not search for the business itself" in result.missing_data[0].reason
-    llmping.chat.assert_not_called()
-    webhunter.search_company.assert_not_called()
+    model_client.chat.assert_not_called()
+    research_client.search_company.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_structured_comparison_keeps_success_when_other_lookup_fails(monkeypatch):
     import app.orchestrator as orchestrator_module
 
-    monkeypatch.setattr(orchestrator_module, "_LOOKUP_WH_RETRIES", 0)
-    monkeypatch.setattr(orchestrator_module, "_LOOKUP_WH_DELAY_S", 0)
-    llmping = AsyncMock(spec=LLMPingClient)
-    llmping.extract_profile = AsyncMock(return_value={
+    monkeypatch.setattr(orchestrator_module, "_LOOKUP_RESEARCH_RETRIES", 0)
+    monkeypatch.setattr(orchestrator_module, "_LOOKUP_RESEARCH_DELAY_S", 0)
+    model_client = AsyncMock(spec=LangGraphClient)
+    model_client.extract_profile = AsyncMock(return_value={
         "description": "Company profile from returned sources",
         "marketPosition": "Challenger",
         "confidence": 90,
         "sourceCount": 2,
     })
-    webhunter = AsyncMock(spec=WebHunterClient)
+    research_client = AsyncMock(spec=ResearchClient)
 
     async def search_company(company, _industry, _metric):
         if company == "ClickUp":
-            raise WebHunterError("provider timed out")
+            raise ResearchError("provider timed out")
         return [
             {
                 "url": f"https://evidence.example/{source_id}",
@@ -445,7 +445,7 @@ async def test_structured_comparison_keeps_success_when_other_lookup_fails(monke
             for source_id in range(2)
         ]
 
-    webhunter.search_company = AsyncMock(side_effect=search_company)
+    research_client.search_company = AsyncMock(side_effect=search_company)
     parser_input = ParserInput(
         intent="compare",
         action={
@@ -464,7 +464,7 @@ async def test_structured_comparison_keeps_success_when_other_lookup_fails(monke
         },
     )
 
-    result = await Orchestrator(llmping=llmping, webhunter=webhunter).execute(
+    result = await Orchestrator(model_client=model_client, research_client=research_client).execute(
         parser_input
     )
 
@@ -473,25 +473,25 @@ async def test_structured_comparison_keeps_success_when_other_lookup_fails(monke
     assert result.answer.comparedTo == []
     assert len(result.answer.sources) == 2
     assert any("ClickUp" in item.field and "timed out" in item.reason for item in result.missing_data)
-    llmping.chat.assert_not_called()
+    model_client.chat.assert_not_called()
 
 
 # ── Question / follow-up tests ──────────────────────────────
 @pytest.mark.asyncio
 async def test_parser_question_returns_answer():
     """Question intent about an in-context company answers
-    from context (no WebHunter calls)."""
+    from context (no Research provider calls)."""
     chat_response = {
         "needs_research": False,
         "research_plan": [],
         "wants_visualizations": False,
     }
     answer_response = {"answer": "CompA is strong because...", "sources": []}
-    llmping = AsyncMock(spec=LLMPingClient)
-    llmping.chat = AsyncMock(side_effect=[chat_response, answer_response])
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.research = AsyncMock(return_value={})
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    model_client = AsyncMock(spec=LangGraphClient)
+    model_client.chat = AsyncMock(side_effect=[chat_response, answer_response])
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.research = AsyncMock(return_value={})
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(
         make_parser_input(
@@ -513,14 +513,14 @@ async def test_parser_question_returns_answer():
     assert result.answer.competitors[0].name == "CompA"
     assert result.answer.competitors[0].source == "context"
     # No fresh lookups were needed.
-    webhunter.search_company.assert_not_called()
+    research_client.search_company.assert_not_called()
 
 
 # ── Failure isolation tests ─────────────────────────────────
 @pytest.mark.asyncio
 async def test_parser_failure_isolation_preserves_valid_data():
     """One failed operation should not invalidate successful data."""
-    # LLMPing returns partial data (missing some fields).
+    # LangGraph returns partial data (missing some fields).
     partial_response = dict(FULL_LLM_RESPONSE)
     partial_response["competitors"] = [
         {
@@ -555,7 +555,7 @@ async def test_parser_failure_isolation_preserves_valid_data():
 @pytest.mark.asyncio
 async def test_parser_no_hallucinated_filler():
     """Missing results should never be fabricated to meet the limit."""
-    # LLMPing returns only 1 competitor even though 3 requested.
+    # LangGraph returns only 1 competitor even though 3 requested.
     sparse_response = dict(FULL_LLM_RESPONSE)
     sparse_response["competitors"] = [
         {
@@ -627,11 +627,11 @@ async def test_parser_partial_status_when_some_data_missing():
 async def test_parser_compare_returns_comparison():
     """Compare intent resolves named entities and returns
     a side-by-side answer block."""
-    llmping = AsyncMock(spec=LLMPingClient)
-    llmping.compare = AsyncMock(return_value="Here is the comparison...")
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.research = AsyncMock(return_value={})
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    model_client = AsyncMock(spec=LangGraphClient)
+    model_client.compare = AsyncMock(return_value="Here is the comparison...")
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.research = AsyncMock(return_value={})
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(
         make_parser_input(
@@ -658,16 +658,16 @@ async def test_parser_compare_returns_comparison():
 @pytest.mark.asyncio
 async def test_parser_explain_returns_explanation():
     """Explain intent returns an explanation + evidence."""
-    llmping = AsyncMock(spec=LLMPingClient)
-    llmping.explain = AsyncMock(
+    model_client = AsyncMock(spec=LangGraphClient)
+    model_client.explain = AsyncMock(
         return_value={
             "explanation": "This matters because...",
             "evidence": [{"label": "Share", "detail": "40% of market"}],
         }
     )
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.research = AsyncMock(return_value={})
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.research = AsyncMock(return_value={})
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(
         make_parser_input(

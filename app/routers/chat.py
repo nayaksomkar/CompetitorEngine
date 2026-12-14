@@ -3,8 +3,8 @@ import structlog
 
 from app.orchestrator import Orchestrator
 from app.schemas.output import ChatRequest, ChatResponse
-from app.services.llmping_client import LLMPingError
-from app.services.webhunter_client import WebHunterError
+from app.services.langgraph_client import LLMError
+from app.services.research import ResearchError
 
 logger = structlog.get_logger(__name__)
 
@@ -18,7 +18,7 @@ router = APIRouter(prefix="/api/v1", tags=["chat"])
     summary="Chat follow-up",
     description=(
         "Conversational follow-up after an Overview. CompetitorEngine "
-        "asks LLMPing whether fresh research is needed, runs the internal "
+        "asks LangGraph whether fresh research is needed, runs the internal "
         "research pipeline if so, and returns a clean answer plus optional "
         "mini-charts."
     ),
@@ -34,7 +34,7 @@ async def chat(request: ChatRequest) -> ChatResponse:
             current_analysis=request.current_analysis,
             fresh_research=request.fresh_research,
         )
-    except (LLMPingError, WebHunterError) as e:
+    except (LLMError, ResearchError) as e:
         log.error("chat_upstream_error", error=str(e))
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

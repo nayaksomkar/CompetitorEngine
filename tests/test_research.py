@@ -1,7 +1,7 @@
 """Targeted tests for the internal multi-provider research module.
 
 Providers are replaced with in-memory fakes so these tests never call
-Jina, Firecrawl, Crawl4AI, or LLMPing. They lock the important
+Jina, Firecrawl, Crawl4AI, or LangGraph. They lock the important
 invariants: bounded limits, fallback order, verbatim claim
 traceability, strict graph validation, and metadata exposure.
 """
@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from app.schemas.business import FormInput
+import app.services.research as research_module
 from app.services.research import (
     HARD_MAX_PAGES,
     HARD_MAX_QUESTIONS,
@@ -20,21 +21,33 @@ from app.services.research import (
     NumericalClaim,
     PlannerOutcome,
     ResearchClient,
+    ResearchQuestion,
     ScrapedPage,
     SearchResult,
     build_analysis_brief,
     plan_research,
     _coerce_number,
+    _prepare_page,
     _validate_claims,
     _validate_graphs,
 )
+
+
+def test_research_limits_cap_questions_and_pages_at_two(monkeypatch):
+    monkeypatch.setattr(research_module.settings, "research_max_questions", 8)
+    monkeypatch.setattr(research_module.settings, "research_max_pages", 8)
+
+    limits = research_module.research_limits()
+
+    assert limits.max_questions == 2
+    assert limits.max_pages == 2
 
 
 def _json_answer(data: dict[str, Any]) -> dict[str, str]:
     return {"answer": json.dumps(data)}
 
 
-class FakeLLMPing:
+class FakeLangGraph:
     """Task-dispatching fake for the three research LLM stages."""
 
     def __init__(
@@ -227,8 +240,8 @@ GRAPHS = [
 ]
 
 
-def _client() -> tuple[ResearchClient, FakeLLMPing, FakeJina, FakeFirecrawl, FakeCrawl4AI]:
-    llm = FakeLLMPing(PLAN, CLAIMS, GRAPHS)
+def _client() -> tuple[ResearchClient, FakeLangGraph, FakeJina, FakeFirecrawl, FakeCrawl4AI]:
+    llm = FakeLangGraph(PLAN, CLAIMS, GRAPHS)
     jina = FakeJina(
         [
             SearchResult(
@@ -253,12 +266,115 @@ def _client() -> tuple[ResearchClient, FakeLLMPing, FakeJina, FakeFirecrawl, Fak
     )
     crawl4ai = FakeCrawl4AI()
     client = ResearchClient(
-        llmping=llm,  # type: ignore[arg-type]
+        model_client=llm,  # type: ignore[arg-type]
         jina=jina,  # type: ignore[arg-type]
         firecrawl=firecrawl,  # type: ignore[arg-type]
         crawl4ai=crawl4ai,  # type: ignore[arg-type]
     )
     return client, llm, jina, firecrawl, crawl4ai
+
+
+def test_page_selection_requires_numeric_search_evidence():
+    client, _, _, _, _ = _client()
+    question = ResearchQuestion(
+        question="What is Acme revenue?",
+        search_query="Acme revenue",
+        target_entities=["Acme"],
+        metrics=["revenue"],
+    )
+    results = [
+        SearchResult(
+            url="https://acme.com/about",
+            title="About Acme",
+            snippet="Acme provides business software.",
+            source="jina",
+            question=question.question,
+        ),
+        SearchResult(
+            url="https://acme.com/report",
+            title="Acme revenue report",
+            snippet="Acme reported revenue of $15M in 2024.",
+            source="jina",
+            question=question.question,
+        ),
+    ]
+    selected = client._select_pages(results, [question], 2)
+    assert [item.url for item in selected] == ["https://acme.com/report"]
+
+
+def test_scraped_page_without_numeric_metric_is_not_verified():
+    question = ResearchQuestion(
+        question="Acme revenue",
+        search_query="Acme revenue",
+        target_entities=["Acme"],
+        metrics=["revenue"],
+    )
+    result = SearchResult(
+        url="https://acme.com/about",
+        title="Acme company profile",
+        snippet="Acme provides enterprise software.",
+        source="jina",
+    )
+    page = ScrapedPage(
+        url=result.url,
+        title=result.title,
+        markdown=(
+            "Acme builds enterprise software for businesses and provides "
+            "support across multiple product categories and customer markets. "
+        ) * 3,
+        source="jina_reader",
+    )
+    prepared = _prepare_page(page, result, question)
+    assert prepared.verification_status == "unverified"
+    assert prepared.excerpts == []
+    assert prepared.error == "no relevant numerical evidence found on page"
+
+
+@pytest.mark.asyncio
+async def test_research_retries_search_with_numeric_query_before_reading_pages():
+    class RetryJina(FakeJina):
+        def __init__(self):
+            super().__init__([], {"https://acme.com/report": ACME_PAGE})
+
+        async def search(self, query, max_results=None):
+            self.search_calls.append(query)
+            if len(self.search_calls) == 1:
+                return [SearchResult(
+                    url="https://acme.com/about",
+                    title="Acme overview",
+                    snippet="Acme provides enterprise software.",
+                    source="jina",
+                )]
+            return [SearchResult(
+                url="https://acme.com/report",
+                title="Acme revenue report",
+                snippet="Acme reported revenue of $15M in 2023.",
+                source="jina",
+            )]
+
+    llm = FakeLangGraph(PLAN, CLAIMS, GRAPHS)
+    jina = RetryJina()
+    client = ResearchClient(
+        model_client=llm,  # type: ignore[arg-type]
+        jina=jina,  # type: ignore[arg-type]
+        firecrawl=FakeFirecrawl([]),
+        crawl4ai=FakeCrawl4AI(),
+    )
+    try:
+        result = await client.research(
+            business={"business_name": "Acme", "industry": "Widgets"},
+            research_types=["competitor_research"],
+        )
+    finally:
+        await client.close()
+
+    metadata = result["_research_metadata"]
+    assert len(jina.search_calls) == 2
+    assert "official annual report published statistics" in jina.search_calls[1]
+    assert metadata["numeric_search"][0]["numeric_results"] == 1
+    assert metadata["pages_scraped"] == 1
+    assert metadata["numerical_claims_verified"] == 2
+    assert all("$" in source["snippet"] for source in result["raw"]["search_results"])
 
 
 @pytest.mark.asyncio
@@ -284,8 +400,10 @@ async def test_research_pipeline_bounded_and_metadata_complete():
     ]
     assert len(metadata["questions"]) <= HARD_MAX_QUESTIONS
     assert metadata["searches_performed"] == 1
-    assert set(jina.search_calls) == {"Acme revenue 2022 2023"}
-    assert set(firecrawl.search_calls) == {"Acme revenue 2022 2023"}
+    assert len(jina.search_calls) == 1
+    assert "Acme revenue 2022 2023" in jina.search_calls[0]
+    assert "reported numerical figures" in jina.search_calls[0]
+    assert firecrawl.search_calls == jina.search_calls
     assert metadata["pages_selected"] <= HARD_MAX_PAGES
     assert metadata["pages_selected"] == 2
     assert metadata["pages_scraped"] == 2
@@ -331,6 +449,17 @@ def test_claims_require_verbatim_excerpt_and_scraped_source():
     accepted = _validate_claims([good], [page])
     assert len(accepted) == 1
     assert accepted[0].value == 10000000
+
+    unrelated = dict(good)
+    unrelated["entity"] = "Dr Sturm"
+    question = ResearchQuestion(
+        question="Acme revenue in 2022",
+        search_query="Acme annual revenue 2022",
+        target_entities=["Acme"],
+        metrics=["annual revenue"],
+    )
+    assert _validate_claims([unrelated], [page], [question]) == []
+    assert len(_validate_claims([good], [page], [question])) == 1
 
 
 def _claim(
@@ -454,7 +583,7 @@ def test_coerce_number_handles_real_world_formats():
 def test_research_metadata_is_exposed_on_analysis_result():
     from app.orchestrator import Orchestrator
 
-    orch = Orchestrator(llmping=_NoopLLM(), webhunter=_NoopResearch())  # type: ignore[arg-type]
+    orch = Orchestrator(model_client=_NoopLLM(), research_client=_NoopResearch())  # type: ignore[arg-type]
     result = orch._build_analysis_result(
         form_input=FormInput(
             business_name="Acme",
@@ -471,15 +600,11 @@ def test_research_metadata_is_exposed_on_analysis_result():
 
 
 class _NoopLLM:
-    base_url = ""
-
     async def close(self) -> None:
         return None
 
 
 class _NoopResearch:
-    base_url = "internal (research module)"
-
     async def close(self) -> None:
         return None
 
@@ -489,7 +614,7 @@ class _NoopResearch:
 
 @pytest.mark.asyncio
 async def test_planner_reports_research_not_needed():
-    llm = FakeLLMPing(
+    llm = FakeLangGraph(
         {"research_needed": False, "reason": "context sufficient", "questions": []},
         [],
         [],
@@ -532,14 +657,14 @@ async def test_planner_failure_falls_back_without_raising():
 @pytest.mark.asyncio
 async def test_research_skipped_when_context_is_sufficient():
     plan = {"research_needed": False, "reason": "already answered", "questions": []}
-    llm = FakeLLMPing(plan, CLAIMS, GRAPHS)
+    llm = FakeLangGraph(plan, CLAIMS, GRAPHS)
     jina = FakeJina(
         [SearchResult(url="https://acme.com/report", title="t", snippet="s", source="jina")],
         {"https://acme.com/report": ACME_PAGE},
     )
     firecrawl = FakeFirecrawl([])
     crawl4ai = FakeCrawl4AI()
-    client = ResearchClient(llmping=llm, jina=jina, firecrawl=firecrawl, crawl4ai=crawl4ai)
+    client = ResearchClient(model_client=llm, jina=jina, firecrawl=firecrawl, crawl4ai=crawl4ai)
     try:
         result = await client.research(
             business={"business_name": "Acme", "user_query": "revenue?"},
@@ -563,14 +688,14 @@ async def test_research_skipped_when_context_is_sufficient():
 
 @pytest.mark.asyncio
 async def test_planner_avoids_repeating_prior_queries():
-    llm = FakeLLMPing(PLAN, CLAIMS, GRAPHS)
+    llm = FakeLangGraph(PLAN, CLAIMS, GRAPHS)
     jina = FakeJina(
         [SearchResult(url="https://acme.com/report", title="t", snippet="s", source="jina")],
         {"https://acme.com/report": ACME_PAGE},
     )
     firecrawl = FakeFirecrawl([])
     crawl4ai = FakeCrawl4AI()
-    client = ResearchClient(llmping=llm, jina=jina, firecrawl=firecrawl, crawl4ai=crawl4ai)
+    client = ResearchClient(model_client=llm, jina=jina, firecrawl=firecrawl, crawl4ai=crawl4ai)
     try:
         result = await client.research(
             business={"business_name": "Acme", "user_query": "revenue again"},
@@ -585,10 +710,13 @@ async def test_planner_avoids_repeating_prior_queries():
 
     metadata = result["_research_metadata"]
     # The planner question was deduped away, so deterministic fallback
-    # questions ran instead — with a different query.
+    # questions ran instead — with a different, numerical-focused query.
     assert metadata["planner_mode"] == "fallback"
     assert "Acme revenue 2022 2023" not in metadata["search_queries"]
-    assert jina.search_calls == [metadata["search_queries"][0]]
+    assert len(jina.search_calls) == 2
+    assert jina.search_calls == metadata["search_queries"]
+    assert "market share" in jina.search_calls[1]
+    assert jina.read_calls == []
 
 
 def test_build_analysis_brief_is_compact_and_bounded():
@@ -625,7 +753,7 @@ def test_build_analysis_brief_is_compact_and_bounded():
 def test_orchestrator_maps_research_to_charts_tables_and_context():
     from app.orchestrator import Orchestrator
 
-    orch = Orchestrator(llmping=_NoopLLM(), webhunter=_NoopResearch())  # type: ignore[arg-type]
+    orch = Orchestrator(model_client=_NoopLLM(), research_client=_NoopResearch())  # type: ignore[arg-type]
     acme_claims = [_claim(10000000, "2022"), _claim(15000000, "2023")]
     cross_entity_claims = [
         _claim(15000000, "2023"),
@@ -677,19 +805,19 @@ async def test_chat_reuses_context_without_repeat_research():
     from unittest.mock import AsyncMock
 
     from app.orchestrator import Orchestrator
-    from app.services.llmping_client import LLMPingClient
+    from app.services.langgraph_client import LangGraphClient
 
     plan = {"research_needed": False, "reason": "already answered", "questions": []}
-    llm = FakeLLMPing(plan, CLAIMS, GRAPHS)
+    llm = FakeLangGraph(plan, CLAIMS, GRAPHS)
     jina = FakeJina(
         [SearchResult(url="https://acme.com/report", title="t", snippet="s", source="jina")],
         {"https://acme.com/report": ACME_PAGE},
     )
     research_client = ResearchClient(
-        llmping=llm, jina=jina, firecrawl=FakeFirecrawl([]), crawl4ai=FakeCrawl4AI()
+        model_client=llm, jina=jina, firecrawl=FakeFirecrawl([]), crawl4ai=FakeCrawl4AI()
     )
 
-    orchestrator_llm = AsyncMock(spec=LLMPingClient)
+    orchestrator_llm = AsyncMock(spec=LangGraphClient)
     orchestrator_llm.chat = AsyncMock(
         side_effect=[
             {  # decide_research_need
@@ -701,7 +829,7 @@ async def test_chat_reuses_context_without_repeat_research():
         ]
     )
 
-    orch = Orchestrator(llmping=orchestrator_llm, webhunter=research_client)  # type: ignore[arg-type]
+    orch = Orchestrator(model_client=orchestrator_llm, research_client=research_client)  # type: ignore[arg-type]
     prior_research = {
         "questions": ["How did Acme revenue change?"],
         "search_queries": ["acme revenue 2022 2023"],
@@ -744,3 +872,26 @@ async def test_chat_reuses_context_without_repeat_research():
     assert response.research["status"] == "skipped"
     assert response.research_context["verified_claims"][0]["entity"] == "Acme"
     assert response.sources[0].url == "https://acme.com/report"
+
+
+def test_financial_window_keeps_cap_and_prefers_financial_lines():
+    from app.services.research import MAX_LLM_SOURCE_CHARS, _financial_window
+
+    filler = "Legal boilerplate and navigation text without numbers. " * 200
+    revenue_line = "| Net sales | $191.5 million | $194.0 million |"
+    context_line = "Management discussed full year results and outlook."
+    markdown = "\n".join(
+        [f"# 10-K cover page {i}" for i in range(30)]
+        + [filler]
+        + [context_line, revenue_line, context_line]
+        + [filler]
+    )
+    window = _financial_window(markdown, MAX_LLM_SOURCE_CHARS)
+    # Hard cap preserved.
+    assert len(window) <= MAX_LLM_SOURCE_CHARS
+    # The financial line survived even though it sits far past the head.
+    assert "$191.5 million" in window
+    assert "full year results" in window
+
+    # Short pages pass through untouched.
+    assert _financial_window("short page", 8000) == "short page"

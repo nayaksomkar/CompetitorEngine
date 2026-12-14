@@ -4,8 +4,8 @@ CompetitorEngine — pure orchestrator.
 This module does no reasoning, no prompting, no scraping. Its only
 job is to:
   1. Decide what information the user's request needs.
-  2. Call the internal research module for fresh external research when needed.
-  3. Call LLMPing to reason over that context.
+  2. Call external research provider APIs for fresh evidence when needed.
+  3. Call LangGraph to reason over that context.
   4. Validate and normalize the response into a clean
       frontend-ready shape.
 
@@ -19,7 +19,7 @@ Parser-driven flow (PARSER.md):
 The "Ask About Any Company" flow (ORCHESTRATOR.md §5):
   For question/compare/explain intents that name a company not
   in the session context, the orchestrator searches via the
-  research module (Jina AI, Firecrawl, Crawl4AI), asks LLMPing
+  research module (Jina AI, Firecrawl, Crawl4AI), asks LangGraph
   to extract a strict profile, and returns the merged result in
   an `answer` block — writing the new entity into the compact
   context (evicting the oldest active entity when the 3-company
@@ -92,34 +92,19 @@ from app.schemas.output import (
     Source,
     UIState,
 )
-from app.services.llmping_client import LLMPingClient, LLMPingError
+from app.services.langgraph_client import (
+    LLMError,
+    LangGraphClient,
+    get_default_model_client,
+)
 from app.services.research import (
     LOOKUP_HTTP_TIMEOUT_S,
-    ResearchClient as WebHunterClient,
-    ResearchError as WebHunterError,
+    ResearchClient,
+    ResearchError,
     build_analysis_brief,
 )
 
 logger = structlog.get_logger(__name__)
-
-
-# Holds the most recent resolved URLs for visibility from outside the
-# orchestrator (e.g. the FastAPI lifespan reports them on `/`).
-_resolved_upstreams: dict[str, str | None] = {"llmping": None, "webhunter": None}
-
-
-def get_resolved_upstreams() -> dict[str, str | None]:
-    """Return the URLs most recently resolved by an Orchestrator instance.
-
-    Updated by `Orchestrator.__init__` and by every successful upstream
-    call (lazy resolution). `None` means discovery hasn't run yet or
-    no candidate answered.
-    """
-    # Filter out any non-string values (e.g., mock objects from tests)
-    return {
-        k: v if isinstance(v, str) or v is None else None
-        for k, v in _resolved_upstreams.items()
-    }
 
 
 # 24h TTL cache for evicted entity profiles (ORCHESTRATOR.md §8.4).
@@ -130,20 +115,24 @@ _evicted_profile_cache: dict[str, dict[str, Any]] = {}
 _EVICTED_TTL_S = 24 * 3600
 
 
-# What the Overview analysis is required to return from LLMPing.
+# What the Overview analysis is required to return from LangGraph.
 OVERVIEW_REQUIRED_OUTPUTS = [
     "executive_summary",
     "market_info",
     "competitors",
+    "products",
+    "pricing_tiers",
     "positioning",
     "swot",
-    "comparisons",
     "gaps",
     "opportunities",
     "risks",
+    "market_gaps",
+    "insights",
     "recommendations",
     "action_plan",
-    "visualizations",
+    "reports",
+    "metric_cards",
 ]
 
 # Retry policy (PARSER.md §4.2, ORCHESTRATOR.md §7.1).
@@ -153,9 +142,9 @@ _SINGLE_OP_MAX_RETRIES = 1
 _SINGLE_OP_RETRY_DELAY_S = 0.5
 
 # Per-entity lookup retry policy (ORCHESTRATOR.md §7.1):
-# Research module search 2 retries / 1s; LLMPing extraction 2 retries / 500ms.
-_LOOKUP_WH_RETRIES = 2
-_LOOKUP_WH_DELAY_S = 1.0
+# Research module search 2 retries / 1s; LangGraph extraction 2 retries / 500ms.
+_LOOKUP_RESEARCH_RETRIES = 2
+_LOOKUP_RESEARCH_DELAY_S = 1.0
 _LOOKUP_LLM_RETRIES = 2
 _LOOKUP_LLM_DELAY_S = 0.5
 
@@ -168,7 +157,7 @@ _LOOKUP_LLM_DELAY_S = 0.5
 # are skipped and the entity is reported partial instead of
 # timing out the whole request. With LOOKUP_HTTP_TIMEOUT_S=60
 # this admits at most 2 real attempts (~121s worst case).
-_LOOKUP_WH_BUDGET_S = 130.0
+_LOOKUP_RESEARCH_BUDGET_S = 130.0
 _LOOKUP_OPERATION_TIMEOUT_S = 80.0
 
 # Lookup budget: cap each request at 3 research searches so one
@@ -244,7 +233,7 @@ class _ResolvedEntities:
     context_update: dict[str, Any] | None = None
     mentions: list[str] = field(default_factory=list)
     # True when at least one named entity needed a fresh
-    # research/LLMPing lookup (vs. pure context question).
+    # research/LangGraph lookup (vs. pure context question).
     attempted: bool = False
 
     @property
@@ -266,59 +255,13 @@ class Orchestrator:
 
     def __init__(
         self,
-        llmping: LLMPingClient | None = None,
-        webhunter: WebHunterClient | None = None,
+        model_client: LangGraphClient | None = None,
+        research_client: ResearchClient | None = None,
     ):
-        self.llmping = llmping or LLMPingClient()
-        self.webhunter = webhunter or WebHunterClient()
-        # If the caller supplied pre-configured clients with explicit
-        # URLs, surface those immediately. Otherwise schedule a
-        # non-blocking discovery pass for LLMPing only.
-        llm_url = getattr(self.llmping, "base_url", "") or ""
-        if isinstance(llm_url, str) and llm_url:
-            _resolved_upstreams["llmping"] = llm_url
-        # Research runs in-process. Retain the legacy "webhunter" key for
-        # observability, recording an explicitly supplied base URL when
-        # present (compatibility shims/tests) and otherwise marking it
-        # internal.
-        research_url = getattr(self.webhunter, "base_url", "") or ""
-        if (
-            isinstance(research_url, str)
-            and research_url
-            and research_url != "internal (research module)"
-        ):
-            _resolved_upstreams["webhunter"] = research_url
-        else:
-            _resolved_upstreams["webhunter"] = "internal (research module)"
-        if not (isinstance(llm_url, str) and llm_url):
-            self._kickoff_resolution()
-
-    def _kickoff_resolution(self) -> None:
-        """Schedule a background resolution pass for LLMPing only. Safe to call repeatedly."""
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return  # No loop yet (e.g. constructed at import time); skip.
-        loop.create_task(self._resolve_upstreams())
-
-    async def _resolve_upstreams(self) -> None:
-        """Resolve LLMPing upstream; record result.
-
-        Never raises — failure to resolve is logged but does not block
-        request handling. Per-request calls will trigger lazy
-        resolution and surface structured errors via the existing
-        fault-tolerance paths.
-        """
-        try:
-            llm_url = await self.llmping.resolve()
-            if llm_url:
-                _resolved_upstreams["llmping"] = llm_url
-                logger.info("upstream_resolved", service="llmping", url=llm_url)
-            else:
-                logger.warning("upstream_unresolved", service="llmping")
-            # Research module is internal — no resolution needed
-        except Exception as e:  # pragma: no cover — defensive
-            logger.warning("upstream_resolution_error", error=str(e))
+        self.model_client = model_client or get_default_model_client()
+        self.research_client = research_client or ResearchClient(
+            model_client=self.model_client
+        )
 
     # ── Overview ───────────────────────────────────────────────
     async def run_overview(
@@ -330,7 +273,7 @@ class Orchestrator:
     ) -> AnalysisResult:
         """
         Full competitive analysis pipeline:
-          Research module (fresh research) → LLMPing (synthesis) →
+          Research module (fresh research) → LangGraph (synthesis) →
           validate → AnalysisResult.
         """
         start = time.time()
@@ -353,13 +296,13 @@ class Orchestrator:
         research_metadata: dict[str, Any] = {}
         if research_types:
             try:
-                research = await self.webhunter.research(
+                research = await self.research_client.research(
                     business=business,
                     research_types=research_types,
                     existing_context=existing_context,
                     prior_research=prior_research,
                 )
-                # Keep provenance out of the LLMPing synthesis payload;
+                # Keep provenance out of the LangGraph synthesis payload;
                 # it is returned to the client as response metadata.
                 if isinstance(research, dict):
                     raw_metadata = research.pop("_research_metadata", {})
@@ -418,11 +361,11 @@ class Orchestrator:
                                 + (f"; {attempt_details}" if attempt_details else "")
                                 + ")"
                             )
-            except WebHunterError as e:
+            except ResearchError as e:
                 # Never let a research failure kill the analysis —
-                # LLMPing can still synthesize from context alone.
+                # LangGraph can still synthesize from context alone.
                 reason = str(e)[:240]
-                log.warning("webhunter_failed_continuing", error=reason)
+                log.warning("research_failed_continuing", error=reason)
                 provider_failures.append(reason)
                 research = {}
 
@@ -453,10 +396,15 @@ class Orchestrator:
         }
 
         try:
-            llm_response = await self.llmping.chat(payload)
-        except LLMPingError:
-            log.error("llmping_failed")
+            llm_response = await self.model_client.chat(payload)
+        except LLMError:
+            log.error("model_client_failed")
             raise
+
+        if llm_response.get("_structured_fallback"):
+            research_metadata["analysis_fallback"] = llm_response.get(
+                "_fallback_reason", "AI analysis was unavailable"
+            )
 
         # 3. Validate + normalize → AnalysisResult.
         result = self._build_analysis_result(
@@ -474,9 +422,9 @@ class Orchestrator:
             self._charts_from_research(research_metadata),
         )
         if not result.comparisons:
-            result.comparisons = self._comparisons_from_research(
-                research_metadata
-            )
+            result.comparisons = self._comparisons_from_competitors(
+                result.competitors
+            ) or self._comparisons_from_research(research_metadata)
         result = self._normalize_result(result)
 
         log.info(
@@ -498,14 +446,14 @@ class Orchestrator:
         """
         Conversational follow-up. Decides whether to call the research module
         for fresh research or just hand the existing context to
-        LLMPing. Sessions are owned by LLMPing — we just forward
+        LangGraph. Sessions are owned by LangGraph — we just forward
         the session_id.
         """
         sid = session_id or str(uuid.uuid4())
         log = logger.bind(session_id=sid)
         log.info("chat_started")
 
-        # 1. Ask LLMPing whether new research is required.
+        # 1. Ask LangGraph whether new research is required.
         decision_payload = {
             "task": "decide_research_need",
             "session_id": sid,
@@ -514,9 +462,9 @@ class Orchestrator:
         }
         decision: dict[str, Any] = {}
         try:
-            decision = await self.llmping.chat(decision_payload)
-        except LLMPingError as e:
-            log.warning("llmping_decide_failed", error=str(e))
+            decision = await self.model_client.chat(decision_payload)
+        except LLMError as e:
+            log.warning("model_client_decide_failed", error=str(e))
         if not isinstance(decision, dict):
             # Malformed upstream response — treat as "no
             # research needed" and answer from context alone.
@@ -539,18 +487,18 @@ class Orchestrator:
             )
             business.setdefault("user_query", message)
             try:
-                research_data = await self.webhunter.research(
+                research_data = await self.research_client.research(
                     business=business,
                     research_types=research_types,
                     existing_context=current_analysis,
                     prior_research=prior_research,
                     allow_no_research=True,
                 )
-            except WebHunterError as e:
+            except ResearchError as e:
                 log.warning("research_chat_failed", error=str(e))
                 research_data = {}
 
-        # Keep internal provenance out of the LLMPing payload; surface it
+        # Keep internal provenance out of the LangGraph payload; surface it
         # on the response instead.
         if isinstance(research_data, dict):
             raw_metadata = research_data.get("_research_metadata")
@@ -579,7 +527,7 @@ class Orchestrator:
             research_data, research_metadata
         )
 
-        # 3. Get the answer from LLMPing. The verified brief lets the
+        # 3. Get the answer from LangGraph. The verified brief lets the
         #    model explain existing numbers without re-researching.
         answer_payload = {
             "task": "answer_question",
@@ -595,7 +543,7 @@ class Orchestrator:
             },
             "include_visualizations": include_viz,
         }
-        llm_response = await self.llmping.chat(answer_payload)
+        llm_response = await self.model_client.chat(answer_payload)
         if not isinstance(llm_response, dict):
             llm_response = {}
 
@@ -690,7 +638,7 @@ class Orchestrator:
         requested_count = min(
             max(parser_input.requested_count, 1), _MAX_DYNAMIC_COMPANIES
         )
-        # Pass the limit through to LLMPing so it can scope work.
+        # Pass the limit through to LangGraph so it can scope work.
         form_input.competitors = (form_input.competitors or [])[:requested_count]
 
         # Retry loop for the full bootstrap (PARSER.md §4.2).
@@ -709,7 +657,7 @@ class Orchestrator:
                     ),
                 )
                 break
-            except LLMPingError as e:
+            except LLMError as e:
                 last_error = e
                 logger.warning(
                     "bootstrap_retry",
@@ -1479,10 +1427,10 @@ class Orchestrator:
         message = parser_input.message or ""
         current = parser_input.current_analysis
         try:
-            expl = await self.llmping.explain(
+            expl = await self.model_client.explain(
                 message, current, session_id=parser_input.session_id
             )
-        except LLMPingError as e:
+        except LLMError as e:
             logger.warning("explain_failed", error=str(e))
             expl = {}
 
@@ -1539,7 +1487,7 @@ class Orchestrator:
 
         Each named entity is either `in_context` (cached profile
         from the current analysis or the 24h evicted-profile cache)
-        or `needs_lookup` (fresh research search → LLMPing
+        or `needs_lookup` (fresh research search → LangGraph
         extraction). Lookups run in parallel, capped at
         `_MAX_LOOKUP_BUDGET` research searches per request (§12).
         """
@@ -1630,7 +1578,7 @@ class Orchestrator:
                         field=f"competitors[{company}]",
                         reason=(
                             f"No sources found for {company} after "
-                            f"{_LOOKUP_WH_RETRIES + 1} research "
+                            f"{_LOOKUP_RESEARCH_RETRIES + 1} research "
                             f"attempts (timeout, upstream error, or "
                             f"no results)"
                         ),
@@ -1707,7 +1655,7 @@ class Orchestrator:
     ) -> _LookupOutcome:
         """Look up a single company (§5.1 steps 2-3).
 
-        Research search (2 retries / 1s) → LLMPing extraction
+        Research search (2 retries / 1s) → LangGraph extraction
         (2 retries / 500ms, fallback: raw sources only). The outcome
         distinguishes an empty search from provider, timeout, and
         malformed-response failures while retaining usable evidence.
@@ -1718,34 +1666,34 @@ class Orchestrator:
         search_succeeded = False
         search_errors: list[str] = []
         loop_start = time.monotonic()
-        for attempt in range(_LOOKUP_WH_RETRIES + 1):
+        for attempt in range(_LOOKUP_RESEARCH_RETRIES + 1):
             if attempt > 0 and (
                 time.monotonic() - loop_start + LOOKUP_HTTP_TIMEOUT_S
-                > _LOOKUP_WH_BUDGET_S
+                > _LOOKUP_RESEARCH_BUDGET_S
             ):
                 # Budget cannot fit another full attempt — remaining
                 # retries would push the request past platform
                 # limits. Report what failed instead.
                 log.warning(
                     "lookup_research_budget_exhausted",
-                    attempts_left=_LOOKUP_WH_RETRIES - attempt + 1,
+                    attempts_left=_LOOKUP_RESEARCH_RETRIES - attempt + 1,
                 )
                 break
             try:
-                sources = await self.webhunter.search_company(
+                sources = await self.research_client.search_company(
                     company, industry, metric
                 )
                 search_succeeded = True
                 break
-            except WebHunterError as e:
+            except ResearchError as e:
                 search_errors.append(str(e))
                 log.warning(
                     "lookup_research_failed",
                     attempt=attempt,
                     error=str(e),
                 )
-                if attempt < _LOOKUP_WH_RETRIES:
-                    await asyncio.sleep(_LOOKUP_WH_DELAY_S)
+                if attempt < _LOOKUP_RESEARCH_RETRIES:
+                    await asyncio.sleep(_LOOKUP_RESEARCH_DELAY_S)
         if not sources:
             if search_succeeded:
                 return _LookupOutcome(
@@ -1785,7 +1733,7 @@ class Orchestrator:
         malformed_profile = False
         for attempt in range(_LOOKUP_LLM_RETRIES + 1):
             try:
-                extracted = await self.llmping.extract_profile(
+                extracted = await self.model_client.extract_profile(
                     company, industry, sources, session_id=session_id
                 )
                 if not isinstance(extracted, dict):
@@ -1793,7 +1741,7 @@ class Orchestrator:
                     break
                 profile = extracted
                 break
-            except LLMPingError as e:
+            except LLMError as e:
                 extraction_errors.append(str(e))
                 log.warning(
                     "lookup_extract_failed",
@@ -1869,7 +1817,7 @@ class Orchestrator:
                 status="malformed",
                 competitor=competitor,
                 reason=(
-                    f"LLMPing returned malformed profile data for {company}; "
+                    f"LangGraph returned malformed profile data for {company}; "
                     "source evidence was retained."
                 ),
             )
@@ -1878,7 +1826,7 @@ class Orchestrator:
                 status="malformed",
                 competitor=competitor,
                 reason=(
-                    f"LLMPing returned malformed fields for {company}: "
+                    f"LangGraph returned malformed fields for {company}: "
                     f"{', '.join(sorted(set(malformed_fields)))}; "
                     "valid profile fields and sources were retained."
                 ),
@@ -1888,7 +1836,7 @@ class Orchestrator:
                 status="provider_failed",
                 competitor=competitor,
                 reason=(
-                    f"LLMPing profile extraction failed for {company}; "
+                    f"LangGraph profile extraction failed for {company}; "
                     f"retained available source evidence. {extraction_errors[-1]}"
                 ),
             )
@@ -2363,55 +2311,22 @@ class Orchestrator:
     def _normalize_market_share(
         self, competitors: list[Competitor]
     ) -> None:
-        """Clamp shares to 0-100 and redistribute so they sum to
-        100 (PARSER.md §4.1 'calculate', ±1 rounding tolerance).
-
-        Redistribution only applies when at least two competitors
-        carry a non-zero share — a real distribution. A single
-        lone value (e.g. one 30% among unknowns) is evidence of
-        that company's share, not of the whole market; scaling it
-        to 100% would fabricate a number the sources never gave.
-        """
-        if not competitors:
-            return
-        known_shares = [c for c in competitors if c.marketShare is not None]
-        for competitor in known_shares:
-            competitor.marketShare = max(
-                0.0, min(100.0, competitor.marketShare)
-            )
-        if len(known_shares) != len(competitors):
-            return
-        total = sum(c.marketShare for c in known_shares)
-        if total <= 0:
-            # No share data at all — leave the zeros. An equal
-            # split would fabricate values the upstream never
-            # provided (PARSER.md §11: no hallucinated filler).
-            return
-        non_zero = sum(1 for c in known_shares if c.marketShare > 0)
-        if non_zero < 2:
-            # Lone partial evidence — keep the raw clamped value.
-            return
-        if abs(total - 100.0) <= 1.0:
-            return
-        scale = 100.0 / total
-        for c in known_shares:
-            c.marketShare = round(c.marketShare * scale, 1)
-        # Repair rounding drift on the largest share so the
-        # final sum is exactly 100.
-        drift = round(100.0 - sum(c.marketShare for c in competitors), 1)
-        if drift:
-            largest = max(known_shares, key=lambda c: c.marketShare)
-            largest.marketShare = round(largest.marketShare + drift, 1)
+        """Clamp source-reported shares without rescaling them."""
+        for competitor in competitors:
+            if competitor.marketShare is not None:
+                competitor.marketShare = max(
+                    0.0, min(100.0, competitor.marketShare)
+                )
 
     def _derive_charts(
         self, result: AnalysisResult
     ) -> tuple[list[ChartData], list[str]]:
         """Derive charts from real data (PARSER.md §10).
 
-        marketShare / growthRate / pricing / featureAdoption each
-        produce a bar chart and a pie chart. Entity colors are
-        consistent across charts (§11.4). Empty data produces no
-        chart — values are never fabricated.
+        Reported values produce bars. Relative pie charts are emitted
+        only when their denominator is explicit or the categories sum
+        to a complete distribution. Feature adoption is also grouped
+        into competitor series when published values allow it.
         """
         charts: list[ChartData] = []
         names: list[str] = []
@@ -2420,7 +2335,8 @@ class Orchestrator:
         def entity_color(cid: str, fallback: str) -> str:
             return colors.get(cid) or self._color_for(fallback or cid)
 
-        # marketShare → bar + pie
+        # Reported market shares are never rescaled. A pie is only
+        # meaningful when the cited categories account for the whole market.
         if result.competitors and any(
             c.marketShare is not None and c.marketShare > 0
             for c in result.competitors
@@ -2450,23 +2366,26 @@ class Orchestrator:
                     ],
                 )
             )
-            charts.append(
-                ChartData(
-                    title="Market Share",
-                    kind="pie",
-                    xLabel="Competitor",
-                    yLabel="Share (%)",
-                    series=[
-                        ChartSeries(
-                            id="market-share-pie",
-                            name="Market Share",
-                            color="#10a37f",
-                            points=points,
-                        )
-                    ],
+            names.append("marketShare")
+            share_total = sum(point.value for point in points)
+            if points and abs(share_total - 100.0) <= 1.0:
+                charts.append(
+                    ChartData(
+                        title="Market Share Distribution",
+                        kind="pie",
+                        xLabel="Competitor",
+                        yLabel="Share (%)",
+                        series=[
+                            ChartSeries(
+                                id="market-share-pie",
+                                name="Market Share",
+                                color="#10a37f",
+                                points=points,
+                            )
+                        ],
+                    )
                 )
-            )
-            names.extend(["marketShare", "marketSharePie"])
+                names.append("marketSharePie")
 
         # growthRate → bar + pie
         if result.competitors and any(
@@ -2498,23 +2417,38 @@ class Orchestrator:
                     ],
                 )
             )
-            charts.append(
-                ChartData(
-                    title="Growth Rate",
-                    kind="pie",
-                    xLabel="Competitor",
-                    yLabel="Growth (%)",
-                    series=[
-                        ChartSeries(
-                            id="growth-pie",
-                            name="Growth Rate",
-                            color="#3b82f6",
-                            points=points,
-                        )
-                    ],
-                )
+            names.append("growth")
+            total_positive_growth = sum(
+                point.value for point in points if point.value > 0
             )
-            names.extend(["growth", "growthPie"])
+            if len(points) > 1 and total_positive_growth > 0 and all(
+                point.value >= 0 for point in points
+            ):
+                relative_points = [
+                    ChartPoint(
+                        label=point.label,
+                        value=round(point.value / total_positive_growth * 100, 1),
+                        color=point.color,
+                    )
+                    for point in points
+                ]
+                charts.append(
+                    ChartData(
+                        title="YoY Growth Share (Relative)",
+                        kind="pie",
+                        xLabel="Competitor",
+                        yLabel="Relative growth contribution (%)",
+                        series=[
+                            ChartSeries(
+                                id="growth-share-relative",
+                                name="Relative Growth Share",
+                                color="#3b82f6",
+                                points=relative_points,
+                            )
+                        ],
+                    )
+                )
+                names.append("growthShareRelative")
 
         # pricingTiers[].priceMonthly → bar + pie
         priced = [
@@ -2547,23 +2481,74 @@ class Orchestrator:
                     ],
                 )
             )
-            charts.append(
-                ChartData(
-                    title="Pricing",
-                    kind="pie",
-                    xLabel="Tier",
-                    yLabel="Monthly (₹)",
-                    series=[
-                        ChartSeries(
-                            id="pricing-pie",
-                            name="Monthly Price",
+            names.append("pricing")
+            total_price = sum(point.value for point in points if point.value > 0)
+            if len(points) > 1 and total_price > 0 and all(
+                point.value >= 0 for point in points
+            ):
+                relative_prices = [
+                    ChartPoint(
+                        label=point.label,
+                        value=round(point.value / total_price * 100, 1),
+                        color=point.color,
+                    )
+                    for point in points
+                ]
+                charts.append(
+                    ChartData(
+                        title="Relative Pricing Share",
+                        kind="pie",
+                        xLabel="Tier",
+                        yLabel="Share of listed price values (%)",
+                        series=[ChartSeries(
+                            id="pricing-share-relative",
+                            name="Relative Price Share",
                             color="#8b5cf6",
-                            points=points,
-                        )
-                    ],
+                            points=relative_prices,
+                        )],
+                    )
                 )
-            )
-            names.extend(["pricing", "pricingPie"])
+                names.append("pricingShareRelative")
+
+        # Comparable 50 ml EDP product prices can power a like-for-like
+        # market overview chart without mixing package sizes or categories.
+        comparable_prices: dict[str, list[float]] = {}
+        for product in result.products:
+            label = f"{product.name} {product.category}".casefold()
+            if (
+                product.startingPrice is not None
+                and re.search(r"\b50\s*ml\b", label)
+                and re.search(r"\bedp\b", label)
+            ):
+                comparable_prices.setdefault(
+                    product.competitorId or product.name, []
+                ).append(product.startingPrice)
+        if comparable_prices:
+            competitor_names = {
+                competitor.id: competitor.name for competitor in result.competitors
+            }
+            average_points = [
+                ChartPoint(
+                    label=competitor_names.get(cid, cid),
+                    value=round(sum(values) / len(values), 2),
+                    color=entity_color(cid, cid),
+                )
+                for cid, values in comparable_prices.items()
+            ]
+            if average_points:
+                charts.append(ChartData(
+                    title="Average 50ml EDP Price",
+                    kind="bar",
+                    xLabel="Competitor",
+                    yLabel="Price (₹)",
+                    series=[ChartSeries(
+                        id="average-50ml-edp-price",
+                        name="Average 50ml EDP price",
+                        color="#64748b",
+                        points=average_points,
+                    )],
+                ))
+                names.append("average50mlEdpPrice")
 
         # products[].features[].adoption → bar + pie
         feature_points: list[ChartPoint] = []
@@ -2611,6 +2596,51 @@ class Orchestrator:
                 )
             )
             names.extend(["featureAdoption", "featureAdoptionPie"])
+
+        # Multi-series line chart: competitor series share feature labels
+        # where adoption was explicitly published; absent points stay absent.
+        feature_points_by_competitor: dict[str, list[ChartPoint]] = {}
+        product_names_by_competitor: dict[str, str] = {}
+        for product in result.products:
+            competitor_id = product.competitorId or product.name
+            product_names_by_competitor.setdefault(competitor_id, product.name)
+            feature_points_by_competitor.setdefault(competitor_id, []).extend(
+                ChartPoint(
+                    label=feature.name,
+                    value=feature.adoption,
+                    color=entity_color(product.competitorId, product.name),
+                )
+                for feature in product.features
+                if feature.name and feature.adoption is not None
+            )
+        competitor_names = {
+            competitor.id: competitor.name for competitor in result.competitors
+        }
+        feature_series = [
+            ChartSeries(
+                id=self._slugify(competitor_id),
+                name=competitor_names.get(
+                    competitor_id, product_names_by_competitor[competitor_id]
+                ),
+                color=entity_color(
+                    competitor_id, product_names_by_competitor[competitor_id]
+                ),
+                points=points,
+            )
+            for competitor_id, points in feature_points_by_competitor.items()
+            if points
+        ]
+        if len(feature_series) >= 2 and len({
+            point.label for series in feature_series for point in series.points
+        }) >= 2:
+            charts.append(ChartData(
+                title="Feature Adoption by Competitor",
+                kind="line",
+                xLabel="Feature",
+                yLabel="Adoption (%)",
+                series=feature_series,
+            ))
+            names.append("featureAdoptionByCompetitor")
 
         return charts, names
 
@@ -2782,7 +2812,7 @@ class Orchestrator:
             missing.append(
                 MissingData(
                     field="analysis",
-                    reason="LLMPing returned no usable structured analysis.",
+                    reason="LangGraph returned no usable structured analysis.",
                     severity="warning",
                 )
             )
@@ -3110,14 +3140,14 @@ class Orchestrator:
         processing_time_ms: int,
         research_metadata: dict[str, Any] | None = None,
     ) -> AnalysisResult:
-        """Validate LLMPing's response and assemble AnalysisResult.
+        """Validate LangGraph's response and assemble AnalysisResult.
 
         Tolerates partial structured responses and only preserves
         narrative summaries when returned in their dedicated fields.
         Transport-level failures (timeouts, connection errors) still
-        raise `LLMPingError` upstream.
+        raise `LLMError` upstream.
 
-        Accepts both the legacy LLMPing key style (`market_position`,
+        Accepts both the legacy LangGraph key style (`market_position`,
         `pricing`, `visualizations`) and the current domain style
         (`marketPosition`, `pricingTier`, `series`) — the mappers
         below normalize both into the PARSER.md §2 shapes.
@@ -3128,7 +3158,7 @@ class Orchestrator:
             # downstream ResultCounts / status logic will mark this as
             # `partial` when key sections are empty.
             log = logger.bind(missing=missing)
-            log.warning("llmping_response_partial")
+            log.warning("model_client_response_partial")
 
         evidence_required = bool(llm_response.get("_evidence_required"))
         source_context = self._provider_source_data(research)
@@ -3143,6 +3173,10 @@ class Orchestrator:
             if not isinstance(raw, list):
                 return []
             accepted: list[dict[str, Any]] = []
+            analysis_derived = key in {
+                "marketGaps", "market_gaps", "insights",
+                "recommendations", "action_plan",
+            }
             for item in raw:
                 if not isinstance(item, dict):
                     continue
@@ -3156,10 +3190,24 @@ class Orchestrator:
                     source_context,
                 ):
                     continue
-                if evidence_required and key in {
-                    "marketGaps", "market_gaps", "insights",
-                    "recommendations", "action_plan", "reports",
-                }:
+                if evidence_required and analysis_derived:
+                    narrative = " ".join(
+                        str(item.get(field) or "")
+                        for field in (
+                            "title", "summary", "description", "detail",
+                            "rationale",
+                        )
+                    )
+                    # These sections are analytical and may express a
+                    # conclusion in the model's own words. Keep the citation
+                    # requirement above, while still rejecting numerical
+                    # claims in the narrative unless the cited quote supports
+                    # each number.
+                    if not self._evidence_supports_numeric_mentions(
+                        narrative, item.get("evidence_quotes")
+                    ):
+                        continue
+                if evidence_required and key == "reports":
                     title = item.get("title") or item.get("name")
                     if not self._evidence_supports_text(
                         title, item.get("evidence_quotes")
@@ -3180,7 +3228,7 @@ class Orchestrator:
                         continue
                 accepted_item = dict(item)
                 if evidence_required:
-                    claim_fields = {
+                    claim_fields = {} if analysis_derived else {
                         "competitors": (
                             "description", "funding", "founded", "hq",
                             "pricingTier", "pricing_tier", "marketPosition",
@@ -3226,6 +3274,20 @@ class Orchestrator:
                             )
                         ):
                             accepted_item.pop(field_name, None)
+                    if key in {"marketGaps", "market_gaps"}:
+                        estimate = accepted_item.get(
+                            "estimatedRevenue", accepted_item.get("estimated_revenue")
+                        )
+                        if (
+                            isinstance(estimate, str)
+                            and estimate.strip()
+                            and not estimate.casefold().startswith("scenario estimate:")
+                            and not self._evidence_supports_text(
+                                estimate, item.get("evidence_quotes")
+                            )
+                        ):
+                            accepted_item.pop("estimatedRevenue", None)
+                            accepted_item.pop("estimated_revenue", None)
                     if key == "competitors":
                         for field_name in ("strengths", "weaknesses"):
                             values = accepted_item.get(field_name)
@@ -3327,8 +3389,6 @@ class Orchestrator:
                         "products": ("startingPrice", "starting_price"),
                         "pricingTiers": ("priceMonthly", "price_monthly"),
                         "pricing_tiers": ("priceMonthly", "price_monthly"),
-                        "marketGaps": ("opportunityScore", "opportunity_score", "difficultyScore", "difficulty_score"),
-                        "market_gaps": ("opportunityScore", "opportunity_score", "difficultyScore", "difficulty_score"),
                         "metric_cards": ("value", "change"),
                         "reports": ("pages",),
                         "charts": (),
@@ -3437,6 +3497,10 @@ class Orchestrator:
         }
         validated_products = records("products")
         validated_pricing = records("pricingTiers") or records("pricing_tiers")
+        validated_market_gaps = records("marketGaps") or records("market_gaps")
+        validated_insights = records("insights")
+        validated_recommendations = records("recommendations")
+        validated_action_plan = records("action_plan")
         if evidence_required:
             for record in [*validated_products, *validated_pricing]:
                 competitor_id = record.get(
@@ -3449,7 +3513,7 @@ class Orchestrator:
                     record.pop("competitorId", None)
                     record.pop("competitor_id", None)
 
-        # Build the BusinessProfile from the form (LLMPing is not
+        # Build the BusinessProfile from the form (LangGraph is not
         # allowed to invent fields that contradict the user's input).
         profile = BusinessProfile(
             business_name=form_input.business_name,
@@ -3470,28 +3534,42 @@ class Orchestrator:
             ),
         )
 
-        # LLMPing output hardening: a scalar where a list/dict is
+        # LangGraph output hardening: a scalar where a list/dict is
         # expected must degrade to empty, not crash response
         # construction (a string "gaps" would otherwise iterate
         # into single characters) — task: never trust LLM shape.
-        market_info_raw = (
-            llm_response.get("market_info") if not evidence_required else {}
-        )
-        market_info = (
-            market_info_raw
-            if isinstance(market_info_raw, dict)
-            else {}
-        )
+        market_info_raw = llm_response.get("market_info")
+        market_info: dict[str, Any] = {}
+        if isinstance(market_info_raw, dict):
+            if not evidence_required:
+                market_info = market_info_raw
+            else:
+                urls = llm_response.get("market_info_evidence_urls")
+                quotes = llm_response.get("market_info_evidence_quotes")
+                if self._has_valid_evidence_urls(urls, source_urls) and self._has_valid_evidence_quotes(
+                    quotes, urls, source_context
+                ):
+                    for key, value in market_info_raw.items():
+                        if isinstance(value, str) and self._evidence_supports_text(value, quotes):
+                            market_info[key] = value
+                        elif isinstance(value, (int, float)) and self._evidence_supports_number(
+                            value,
+                            urls,
+                            source_context,
+                            quotes,
+                            percent=("growth" in key.casefold() or "share" in key.casefold()),
+                        ):
+                            market_info[key] = value
 
         return AnalysisResult(
             business_summary=(
                 str(llm_response.get("business_summary") or "")
-                if executive_summary_supported else ""
+                if business_summary_supported else ""
             ),
             profile=profile,
             executive_summary=(
                 str(llm_response.get("executive_summary") or "")
-                if business_summary_supported else ""
+                if executive_summary_supported else ""
             ),
             market_info=market_info,
             positioning=(
@@ -3500,15 +3578,24 @@ class Orchestrator:
             ),
             gaps=(
                 self._string_list(llm_response.get("gaps"))
-                if not evidence_required else []
+                if not evidence_required
+                else [str(item.get("title")) for item in validated_market_gaps if item.get("title")]
             ),
             opportunities=(
                 self._string_list(llm_response.get("opportunities"))
-                if not evidence_required else []
+                if not evidence_required
+                else [
+                    str(item.get("title")) for item in validated_insights
+                    if item.get("title") and str(item.get("category") or "").casefold() == "opportunity"
+                ]
             ),
             risks=(
                 self._string_list(llm_response.get("risks"))
-                if not evidence_required else []
+                if not evidence_required
+                else [
+                    str(item.get("title")) for item in validated_insights
+                    if item.get("title") and str(item.get("category") or "").casefold() == "risk"
+                ]
             ),
             competitors=[
                 self._to_competitor(c)
@@ -3525,21 +3612,19 @@ class Orchestrator:
             ],
             market_gaps=[
                 self._to_market_gap(g)
-                for g in (
-                    records("marketGaps") or records("market_gaps")
-                )
+                for g in validated_market_gaps
             ],
             insights=[
                 self._to_insight(i)
-                for i in records("insights")
+                for i in validated_insights
             ],
             recommendations=[
                 self._to_insight(r, category="Recommendation")
-                for r in records("recommendations")
+                for r in validated_recommendations
             ],
             action_plan=[
                 self._to_action_item(a)
-                for a in records("action_plan")
+                for a in validated_action_plan
             ],
             reports=[
                 self._to_report(r)
@@ -3572,6 +3657,11 @@ class Orchestrator:
                 llm_response.get("sources"), research
             ),
             metadata=Metadata(
+                model_used=(
+                    f"{llm_response.get('provider')}/{llm_response.get('model')}"
+                    if llm_response.get("provider") and llm_response.get("model")
+                    else "llm-brain"
+                ),
                 processing_time_ms=processing_time_ms,
                 research=research_metadata or {},
             ),
@@ -3635,9 +3725,11 @@ class Orchestrator:
         )
 
     def _to_product(self, p: dict[str, Any]) -> Product:
+        competitor_id = str(p.get("competitorId") or p.get("competitor_id") or "")
+        product_name = str(p.get("name") or "")
         features = [
             ProductFeature(
-                id=str(f.get("id") or ""),
+                id=str(f.get("id") or "") or self._slugify(str(f.get("name") or "")),
                 name=str(f.get("name") or ""),
                 description=str(f.get("description") or ""),
                 maturity=(
@@ -3651,9 +3743,9 @@ class Orchestrator:
         ]
         starting = p.get("startingPrice", p.get("starting_price"))
         return Product(
-            id=str(p.get("id") or ""),
-            competitorId=str(p.get("competitorId") or p.get("competitor_id") or ""),
-            name=str(p.get("name") or ""),
+            id=str(p.get("id") or "") or self._slugify(f"{competitor_id}-{product_name}"),
+            competitorId=competitor_id,
+            name=product_name,
             tagline=str(p.get("tagline") or ""),
             category=str(p.get("category") or ""),
             pricingModel=str(p.get("pricingModel") or p.get("pricing_model") or ""),
@@ -3668,6 +3760,8 @@ class Orchestrator:
 
     def _to_pricing_tier(self, p: dict[str, Any]) -> PricingTier:
         price = p.get("priceMonthly", p.get("price_monthly"))
+        competitor_id = str(p.get("competitorId") or p.get("competitor_id") or "")
+        tier_name = str(p.get("name") or "")
         if isinstance(price, bool):
             price = None
         elif isinstance(price, (int, float)) and math.isfinite(float(price)):
@@ -3675,9 +3769,9 @@ class Orchestrator:
         elif price is not None and not isinstance(price, str):
             price = None
         return PricingTier(
-            id=str(p.get("id") or ""),
-            competitorId=str(p.get("competitorId") or p.get("competitor_id") or ""),
-            name=str(p.get("name") or ""),
+            id=str(p.get("id") or "") or self._slugify(f"{competitor_id}-{tier_name}"),
+            competitorId=competitor_id,
+            name=tier_name,
             priceMonthly=price,
             billing=str(p.get("billing") or "monthly"),
             features=[str(f) for f in p.get("features") or []],
@@ -3687,9 +3781,10 @@ class Orchestrator:
         )
 
     def _to_market_gap(self, g: dict[str, Any]) -> MarketGap:
+        title = str(g.get("title") or "")
         return MarketGap(
-            id=str(g.get("id") or ""),
-            title=str(g.get("title") or ""),
+            id=str(g.get("id") or "") or self._slugify(title),
+            title=title,
             description=str(g.get("description") or ""),
             opportunityScore=self._optional_float(g.get("opportunityScore", g.get("opportunity_score"))),
             difficultyScore=self._optional_float(g.get("difficultyScore", g.get("difficulty_score"))),
@@ -3801,7 +3896,7 @@ class Orchestrator:
 
     @staticmethod
     def _string_list(raw: Any) -> list[str]:
-        """String-list coercion for LLMPing fields.
+        """String-list coercion for LangGraph fields.
 
         Only real lists are accepted; a scalar (e.g. the string
         "big market" where a list was expected) degrades to empty
@@ -3871,7 +3966,7 @@ class Orchestrator:
         """Build a §5.2 LookupCompetitor from a profile dict.
 
         `profile` may come from the current analysis (camelCase
-        competitor shape) or from LLMPing extraction (§5.1 schema)
+        competitor shape) or from LangGraph extraction (§5.1 schema)
         — both share the same field names.
         """
         lookup_confidence = None
@@ -3979,9 +4074,9 @@ class Orchestrator:
         current_analysis: dict[str, Any] | None,
         session_id: str | None,
     ) -> str:
-        """Ask LLMPing to synthesize a comparison summary."""
+        """Ask LangGraph to synthesize a comparison summary."""
         try:
-            summary = await self.llmping.compare(
+            summary = await self.model_client.compare(
                 [
                     {
                         "id": e.id,
@@ -3996,7 +4091,7 @@ class Orchestrator:
             )
             if summary:
                 return summary
-        except LLMPingError as e:
+        except LLMError as e:
             logger.warning("compare_summary_failed", error=str(e))
         # Mechanical fallback — data plumbing, not reasoning.
         return "Comparison of " + " vs ".join(e.name for e in entities)
@@ -4217,11 +4312,49 @@ class Orchestrator:
             )
         return charts
 
+    def _comparisons_from_competitors(
+        self,
+        competitors: list[Competitor],
+    ) -> list[ComparisonTable]:
+        """Build a comparison table from source-validated competitor data."""
+        entities = [competitor.name for competitor in competitors if competitor.name]
+        if len(entities) < 2:
+            return []
+        rows: list[ComparisonRow] = []
+        row_specs = (
+            ("Market share", lambda c: f"{c.marketShare:g}%" if c.marketShare is not None else ""),
+            ("YoY growth", lambda c: f"{c.growthRate:g}%" if c.growthRate is not None else ""),
+            ("Pricing tier", lambda c: c.pricingTier),
+            ("Market position", lambda c: c.marketPosition),
+            ("Strengths", lambda c: "; ".join(c.strengths)),
+            ("Weaknesses", lambda c: "; ".join(c.weaknesses)),
+        )
+        for feature, render in row_specs:
+            values = {
+                competitor.name: value
+                for competitor in competitors
+                if competitor.name
+                and (value := str(render(competitor) or "").strip())
+            }
+            if len(values) >= 2:
+                rows.append(ComparisonRow(feature=feature, values=values))
+        if not rows:
+            return []
+        return [ComparisonTable(
+            title="Competitor Comparison",
+            entities=entities,
+            rows=rows,
+            explanation=(
+                "Values are assembled from competitor fields that passed "
+                "source validation; unavailable values are omitted."
+            ),
+        )]
+
     def _comparisons_from_research(
         self,
         research_metadata: dict[str, Any] | None,
     ) -> list[ComparisonTable]:
-        """Build tables from verified claims when LLMPing returned none."""
+        """Build tables from verified claims when LangGraph returned none."""
         if not isinstance(research_metadata, dict):
             return []
         claims = [
@@ -4505,7 +4638,7 @@ class Orchestrator:
         return out
 
     def _to_chart(self, c: dict[str, Any]) -> ChartData | None:
-        """Map an LLMPing chart into the PARSER.md §2.9 ChartData.
+        """Map an LangGraph chart into the PARSER.md §2.9 ChartData.
 
         Accepts the current shape (`kind` + `series[].points`) and
         the legacy shape (`chart_type` + `labels` + `datasets`).
@@ -4790,6 +4923,33 @@ class Orchestrator:
             len(claim_words & quote_words) / len(claim_words) >= 0.67
         )
 
+    @staticmethod
+    def _evidence_supports_numeric_mentions(value: Any, quotes: Any) -> bool:
+        """Require every numeric claim in analytical prose to appear in evidence."""
+        if not isinstance(value, str):
+            return False
+        quote_text = " ".join(
+            quote for quote in quotes if isinstance(quote, str)
+        ) if isinstance(quotes, list) else ""
+        normalize = lambda text: re.sub(r"[^a-z0-9]", "", text.casefold())
+        source_numbers = {
+            normalize(match)
+            for match in re.findall(
+                r"(?<![a-z])(?:[$₹€£]\s*)?\d[\d,.]*(?:\s*(?:%|[kmb]|crore|cr|lakh|lakhs|million|billion))?",
+                quote_text,
+                re.IGNORECASE,
+            )
+        }
+        claim_numbers = {
+            normalize(match)
+            for match in re.findall(
+                r"(?<![a-z])(?:[$₹€£]\s*)?\d[\d,.]*(?:\s*(?:%|[kmb]|crore|cr|lakh|lakhs|million|billion))?",
+                value,
+                re.IGNORECASE,
+            )
+        }
+        return claim_numbers.issubset(source_numbers)
+
     def _evidence_supports_number(
         self,
         value: Any,
@@ -4873,7 +5033,7 @@ class Orchestrator:
         return merged
 
     def _to_source(self, raw: Any, idx: int) -> Source | None:
-        """Map an LLMPing/research source into PARSER.md §2.10."""
+        """Map an LangGraph/research source into PARSER.md §2.10."""
         if isinstance(raw, str):
             if not raw.strip():
                 return None

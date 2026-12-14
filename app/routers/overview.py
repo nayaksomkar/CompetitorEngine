@@ -4,8 +4,8 @@ import structlog
 from app.orchestrator import Orchestrator
 from app.schemas.business import FormInput
 from app.schemas.output import AnalysisResult
-from app.services.llmping_client import LLMPingError
-from app.services.webhunter_client import WebHunterError
+from app.services.langgraph_client import LLMError
+from app.services.research import ResearchError
 
 logger = structlog.get_logger(__name__)
 
@@ -19,8 +19,8 @@ router = APIRouter(prefix="/api/v1", tags=["overview"])
     summary="Run competitive analysis (Overview)",
     description=(
         "Submit business form data. CompetitorEngine runs bounded "
-        "internal research (Jina AI, Firecrawl, Crawl4AI) and uses "
-        "LLMPing for reasoning, then returns a complete structured "
+        "external research APIs (Jina AI, Firecrawl, Crawl4AI) and uses "
+        "LangGraph for reasoning, then returns a complete structured "
         "analysis."
     ),
 )
@@ -30,7 +30,7 @@ async def analyze_business(form_input: FormInput) -> AnalysisResult:
     try:
         orchestrator = Orchestrator()
         return await orchestrator.run_overview(form_input)
-    except (LLMPingError, WebHunterError) as e:
+    except (LLMError, ResearchError) as e:
         log.error("overview_upstream_error", error=str(e))
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

@@ -10,11 +10,8 @@ from app.orchestrator import (
     _evicted_profile_cache,
 )
 from app.schemas.analysis import ParserInput
-from app.services.llmping_client import LLMPingClient
-from app.services.webhunter_client import (
-    WebHunterClient,
-    WebHunterError,
-)
+from app.services.langgraph_client import LangGraphClient
+from app.services.research import ResearchClient, ResearchError
 
 
 def make_context(competitors=None):
@@ -36,9 +33,9 @@ def make_context(competitors=None):
     }
 
 
-def make_lookup_llmping(confidence=78, source_count=5):
-    llmping = AsyncMock(spec=LLMPingClient)
-    llmping.extract_profile = AsyncMock(
+def make_lookup_model_client(confidence=78, source_count=5):
+    model_client = AsyncMock(spec=LangGraphClient)
+    model_client.extract_profile = AsyncMock(
         return_value={
             "name": "Fragante",
             "description": (
@@ -58,13 +55,13 @@ def make_lookup_llmping(confidence=78, source_count=5):
             "sourceCount": source_count,
         }
     )
-    llmping.compare = AsyncMock(return_value="Fragante vs the field.")
-    return llmping
+    model_client.compare = AsyncMock(return_value="Fragante vs the field.")
+    return model_client
 
 
-def make_lookup_webhunter():
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.search_company = AsyncMock(
+def make_lookup_research_client():
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.search_company = AsyncMock(
         return_value=[
             {
                 "url": "https://example.com/fragante-1",
@@ -78,7 +75,7 @@ def make_lookup_webhunter():
             },
         ]
     )
-    return webhunter
+    return research_client
 
 
 @pytest.fixture(autouse=True)
@@ -92,10 +89,10 @@ def clear_evicted_cache():
 @pytest.mark.asyncio
 async def test_question_lookup_flow():
     """A question naming an unknown company triggers
-    WebHunter search → LLMPing extraction → answer block."""
-    llmping = make_lookup_llmping()
-    webhunter = make_lookup_webhunter()
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    Research provider search → LangGraph extraction → answer block."""
+    model_client = make_lookup_model_client()
+    research_client = make_lookup_research_client()
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(
         ParserInput(
@@ -117,10 +114,10 @@ async def test_question_lookup_flow():
 
     # Upstreams were called exactly once per entity; the
     # generic question uses the default profile query.
-    webhunter.search_company.assert_awaited_once_with(
+    research_client.search_company.assert_awaited_once_with(
         "Fragante", "Fragrance", "profile"
     )
-    llmping.extract_profile.assert_awaited_once()
+    model_client.extract_profile.assert_awaited_once()
 
     # Context was written back with the new entity.
     assert result.context_update is not None
@@ -135,9 +132,9 @@ async def test_question_lookup_flow():
 async def test_question_lookup_partial_when_low_confidence():
     """Extraction confidence < 40 marks the entity partial
     and reports it in missing_data (§5.1 step 3)."""
-    llmping = make_lookup_llmping(confidence=20, source_count=5)
-    webhunter = make_lookup_webhunter()
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    model_client = make_lookup_model_client(confidence=20, source_count=5)
+    research_client = make_lookup_research_client()
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(
         ParserInput(
@@ -156,14 +153,14 @@ async def test_question_lookup_partial_when_low_confidence():
 
 @pytest.mark.asyncio
 async def test_lookup_failure_isolation():
-    """WebHunter down → entity skipped, warning reported,
+    """Research provider down → entity skipped, warning reported,
     partial status (§7.2 failure isolation)."""
-    llmping = make_lookup_llmping()
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.search_company = AsyncMock(
-        side_effect=WebHunterError("WebHunter down")
+    model_client = make_lookup_model_client()
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.search_company = AsyncMock(
+        side_effect=ResearchError("Research provider down")
     )
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(
         ParserInput(
@@ -187,9 +184,9 @@ async def test_lookup_failure_isolation():
 @pytest.mark.asyncio
 async def test_lookup_budget_caps_at_three_searches():
     """A message naming 4 companies only looks up 3 (§12)."""
-    llmping = make_lookup_llmping()
-    webhunter = make_lookup_webhunter()
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    model_client = make_lookup_model_client()
+    research_client = make_lookup_research_client()
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(
         ParserInput(
@@ -201,7 +198,7 @@ async def test_lookup_budget_caps_at_three_searches():
             context_update=make_context(),
         )
     )
-    assert webhunter.search_company.await_count <= 3
+    assert research_client.search_company.await_count <= 3
 
 
 # ── Context management & eviction (§8) ────────────────
@@ -209,9 +206,9 @@ async def test_lookup_budget_caps_at_three_searches():
 async def test_eviction_at_fourth_entity():
     """Adding a 4th competitor evicts the oldest active
     entity and reports it in evicted_entities (§8.4)."""
-    llmping = make_lookup_llmping()
-    webhunter = make_lookup_webhunter()
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    model_client = make_lookup_model_client()
+    research_client = make_lookup_research_client()
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     context = make_context(
         competitors=["forest-essentials", "kama-ayurveda", "jo-malone"]
@@ -242,10 +239,10 @@ async def test_eviction_at_fourth_entity():
 @pytest.mark.asyncio
 async def test_evicted_profile_served_from_cache():
     """An evicted entity is answerable from the 24h cache
-    without a fresh WebHunter call (§8.4)."""
-    llmping = make_lookup_llmping()
-    webhunter = make_lookup_webhunter()
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    without a fresh Research provider call (§8.4)."""
+    model_client = make_lookup_model_client()
+    research_client = make_lookup_research_client()
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     context = make_context(
         competitors=["forest-essentials", "kama-ayurveda", "jo-malone"]
@@ -278,7 +275,7 @@ async def test_evicted_profile_served_from_cache():
         },
     )
 
-    webhunter.search_company.reset_mock()
+    research_client.search_company.reset_mock()
     second = await orch.execute(
         ParserInput(
             intent="question",
@@ -289,7 +286,7 @@ async def test_evicted_profile_served_from_cache():
         )
     )
     # Answered from cache — no fresh search.
-    webhunter.search_company.assert_not_awaited()
+    research_client.search_company.assert_not_awaited()
     assert second.answer.competitors[0].name == "Forest Essentials"
     assert second.answer.competitors[0].source == "context"
 
@@ -298,9 +295,9 @@ async def test_evicted_profile_served_from_cache():
 async def test_refine_add_lookup_with_eviction():
     """refine that adds a new competitor runs the lookup
     flow and merges the entity into the analysis data."""
-    llmping = make_lookup_llmping()
-    webhunter = make_lookup_webhunter()
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    model_client = make_lookup_model_client()
+    research_client = make_lookup_research_client()
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     current = {
         "competitors": [
@@ -338,9 +335,9 @@ async def test_refine_add_lookup_with_eviction():
 async def test_refine_remove_competitor():
     """refine with a removal verb drops the entity from
     the data and the active context."""
-    llmping = make_lookup_llmping()
-    webhunter = make_lookup_webhunter()
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    model_client = make_lookup_model_client()
+    research_client = make_lookup_research_client()
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(
         ParserInput(
@@ -482,11 +479,11 @@ FULL_LLM_RESPONSE = {
 
 
 def make_bootstrap_orchestrator(llm_response=FULL_LLM_RESPONSE):
-    llmping = AsyncMock(spec=LLMPingClient)
-    llmping.chat = AsyncMock(return_value=llm_response)
-    webhunter = AsyncMock(spec=WebHunterClient)
-    webhunter.research = AsyncMock(return_value={})
-    return Orchestrator(llmping=llmping, webhunter=webhunter)
+    model_client = AsyncMock(spec=LangGraphClient)
+    model_client.chat = AsyncMock(return_value=llm_response)
+    research_client = AsyncMock(spec=ResearchClient)
+    research_client.research = AsyncMock(return_value={})
+    return Orchestrator(model_client=model_client, research_client=research_client)
 
 
 def make_form_input():
@@ -514,14 +511,14 @@ async def test_derive_charts_from_market_share_and_growth():
     )
     titles = {(c.title, c.kind) for c in result.data.charts}
     assert ("Market Share", "bar") in titles
-    assert ("Market Share", "pie") in titles
+    assert ("Market Share Distribution", "pie") in titles
     assert ("Growth Rate", "bar") in titles
-    assert ("Growth Rate", "pie") in titles
+    assert ("YoY Growth Share (Relative)", "pie") in titles
     assert set(result.derived_data.charts_generated) >= {
         "marketShare",
         "marketSharePie",
         "growth",
-        "growthPie",
+        "growthShareRelative",
     }
     # Points carry the real values and consistent colors.
     share_bar = next(
@@ -536,8 +533,8 @@ async def test_derive_charts_from_market_share_and_growth():
 
 
 @pytest.mark.asyncio
-async def test_market_share_normalized_to_100():
-    """Shares that don't sum to 100 are redistributed."""
+async def test_market_share_preserves_source_values():
+    """Source-reported shares aren't rescaled to fill the whole market."""
     response = dict(FULL_LLM_RESPONSE)
     response["competitors"] = [
         {
@@ -569,8 +566,10 @@ async def test_market_share_normalized_to_100():
             requested_count=3,
         )
     )
-    total = sum(c.marketShare for c in result.data.competitors)
-    assert abs(total - 100.0) < 0.01
+    shares = {c.name: c.marketShare for c in result.data.competitors}
+    assert shares["CompA"] == 80
+    assert shares["CompB"] == 20
+    assert shares["CompC"] == 20
 
 
 @pytest.mark.asyncio
@@ -626,16 +625,16 @@ def test_slugify():
 
 # ── Metric preservation in lookups (§7 alignment) ─────
 @pytest.mark.asyncio
-async def test_market_share_question_steers_webhunter_query():
-    """'What is the market share of X' → WebHunter query must
+async def test_market_share_question_steers_research_client_query():
+    """'What is the market share of X' → Research provider query must
     target market share, not a generic profile."""
-    llmping = make_lookup_llmping(
+    model_client = make_lookup_model_client(
         confidence=78,
         source_count=5,
     )
-    llmping.extract_profile.return_value["marketShare"] = 34.5
-    webhunter = make_lookup_webhunter()
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    model_client.extract_profile.return_value["marketShare"] = 34.5
+    research_client = make_lookup_research_client()
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     result = await orch.execute(
         ParserInput(
@@ -644,7 +643,7 @@ async def test_market_share_question_steers_webhunter_query():
             context_update=make_context(),
         )
     )
-    call = webhunter.search_company.await_args
+    call = research_client.search_company.await_args
     assert call is not None
     assert call.args[2] == "market_share"
 
@@ -654,10 +653,10 @@ async def test_market_share_value_survives_into_answer():
     """An extracted marketShare reaches answer.competitors[].profile;
     a missing one stays None (never 0)."""
     # With a value.
-    llmping = make_lookup_llmping()
-    llmping.extract_profile.return_value["marketShare"] = 34.5
+    model_client = make_lookup_model_client()
+    model_client.extract_profile.return_value["marketShare"] = 34.5
     orch = Orchestrator(
-        llmping=llmping, webhunter=make_lookup_webhunter()
+        model_client=model_client, research_client=make_lookup_research_client()
     )
     result = await orch.execute(
         ParserInput(
@@ -669,9 +668,9 @@ async def test_market_share_value_survives_into_answer():
     assert result.answer.competitors[0].profile.marketShare == 34.5
 
     # Without a value — unavailable, not zero.
-    llmping2 = make_lookup_llmping()
+    model_client2 = make_lookup_model_client()
     orch2 = Orchestrator(
-        llmping=llmping2, webhunter=make_lookup_webhunter()
+        model_client=model_client2, research_client=make_lookup_research_client()
     )
     result2 = await orch2.execute(
         ParserInput(
@@ -686,7 +685,7 @@ async def test_market_share_value_survives_into_answer():
 
 
 def test_garbage_market_share_becomes_none_not_zero():
-    """LLMPing returning a non-numeric share string must not be
+    """LangGraph returning a non-numeric share string must not be
     coerced into a fabricated 0% — it stays unavailable."""
     orch = Orchestrator.__new__(Orchestrator)
     lc = orch._to_lookup_competitor(
@@ -785,7 +784,7 @@ def test_requested_metric_gap_unknown_pricing_tier():
 # ── Entity mention extraction ─────────────────────────
 def test_mentions_strip_sentence_punctuation():
     """'Tell me about Spotify.' must extract 'Spotify', not
-    'Spotify.' — a trailing period pollutes the WebHunter
+    'Spotify.' — a trailing period pollutes the Research provider
     query and the relevance needle."""
     orch = Orchestrator.__new__(Orchestrator)
     mentions = orch._extract_company_mentions(
@@ -851,9 +850,9 @@ def test_evicted_cache_expires():
 async def test_compare_mixed_context_and_lookup():
     """Compare resolves in-context entities and looks up
     unknown ones, returning competitors + comparedTo."""
-    llmping = make_lookup_llmping()
-    webhunter = make_lookup_webhunter()
-    orch = Orchestrator(llmping=llmping, webhunter=webhunter)
+    model_client = make_lookup_model_client()
+    research_client = make_lookup_research_client()
+    orch = Orchestrator(model_client=model_client, research_client=research_client)
 
     context = make_context(competitors=["forest-essentials"])
     current = {
